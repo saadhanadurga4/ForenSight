@@ -1,0 +1,27 @@
+# Dependencies, archived Tauri reference & build artifacts
+node_modules/
+dist/
+src-tauri/
+backend/.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# SQLite runtime databases & logs
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+data/*.db*
+data/*.sqlite*
+logs/
+deliverable/
+
+# Sandbox runtime contents (keep directory structure)
+sandbox_workspace/wipe_targets/*
+!sandbox_workspace/wipe_targets/.gitkeep
+sandbox_workspace/evidence_images/*
+!sandbox_workspace/evidence_images/.gitkeep
+sandbox_workspace/exports/*
+!sandbox_workspace/exports/.gitkeep
+
