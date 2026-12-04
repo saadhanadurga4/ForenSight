@@ -1,4 +1,4 @@
-# STRIVE Secure Forensics & Data Sanitization
+#ForenSight – Integrated Digital Forensics & Secure Data Sanitization Platform
 
 An integrated, sandbox-confined **Digital Forensics & Data Sanitization Workstation** built for **Windows 11**, combining local Examiner authentication, SQLite case management, tamper-evident hash-chained audit logging with Ed25519 Merkle checkpoints, multi-format synthetic disk-image generation (contiguous, fragmented, and FAT32), blind fragmented-file reconstruction, NIST/DoD-mapped file/folder/metadata/virtual-drive sanitization, and cryptographically signed JSON/PDF forensic reporting.
 
