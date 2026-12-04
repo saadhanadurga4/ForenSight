@@ -11,19 +11,50 @@ from backend.core.crypto import sha256_bytes
 from backend.core.db import get_connection, validate_case_id
 from backend.core.errors import ConflictError, InvalidInput, NotFound
 from backend.core.safety import SandboxGuard
+from backend.filesystems.builder import build_synthetic_fat32_disk_image
 from backend.fixtures.sample_builders import (
+    build_fragmentable_jpeg,
+    build_fragmentable_pdf,
+    build_fragmentable_png,
+    build_valid_bmp,
+    build_valid_docx,
+    build_valid_eml,
+    build_valid_gif,
     build_valid_jpeg,
+    build_valid_mp4,
     build_valid_pdf,
+    build_valid_pe,
     build_valid_png,
+    build_valid_sqlite,
+    build_valid_zip,
 )
 
 FIXTURE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{2,64}$")
-ALLOWED_FILE_TYPES = ("JPEG", "PNG", "PDF")
+ALLOWED_FILE_TYPES = (
+    "JPEG",
+    "PNG",
+    "PDF",
+    "GIF",
+    "BMP",
+    "ZIP",
+    "DOCX",
+    "SQLITE",
+    "MP4",
+    "EML",
+    "PE",
+)
+ALLOWED_LAYOUTS = (
+    "contiguous",
+    "fragmented",
+    "fragmented_shuffled",
+    "fat32",
+    "fat32_quick_format",
+)
 MIN_IMAGE_SIZE_KB = 64
 MAX_IMAGE_SIZE_KB = 32768
 
 SYNTHETIC_IMAGE_DISCLAIMER = (
-    "Synthetic raw byte-container evidence generated strictly inside sandbox_workspace "
+    "Synthetic raw/filesystem disk-image evidence generated strictly inside sandbox_workspace "
     "for controlled testing. This is NOT a physical disk image."
 )
 
@@ -31,6 +62,12 @@ _FORBIDDEN_GAP_SIGNATURES = (
     b"\xFF\xD8\xFF",
     b"\x89PNG\r\n\x1a\n",
     b"%PDF-",
+    b"GIF87a",
+    b"GIF89a",
+    b"PK\x03\x04",
+    b"SQLite format 3\x00",
+    b"ftyp",
+    b"From: ",
 )
 
 
@@ -109,22 +146,98 @@ def _atomic_write_new_file(target_path: Path, data: bytes) -> None:
         raise
 
 
-def _build_samples(fixture_id: str, file_types: list[str]) -> list[tuple[str, str, bytes]]:
+def _build_samples(
+    fixture_id: str, file_types: list[str], fragmentable: bool = False
+) -> list[tuple[str, str, bytes]]:
     samples: list[tuple[str, str, bytes]] = []
     for idx, ftype in enumerate(file_types, start=1):
         if ftype == "JPEG":
-            payload = build_valid_jpeg(seed=idx + 3, blocks_per_side=8)
+            payload = (
+                build_fragmentable_jpeg(seed=idx + 3)
+                if fragmentable
+                else build_valid_jpeg(seed=idx + 3, blocks_per_side=8)
+            )
             samples.append(("JPEG", f"{fixture_id}_sample_{idx}.jpg", payload))
         elif ftype == "PNG":
-            payload = build_valid_png(seed=idx + 5, width=32, height=32)
+            payload = (
+                build_fragmentable_png(seed=idx + 5)
+                if fragmentable
+                else build_valid_png(seed=idx + 5, width=32, height=32)
+            )
             samples.append(("PNG", f"{fixture_id}_sample_{idx}.png", payload))
         elif ftype == "PDF":
-            payload = build_valid_pdf(
-                title_text="STRIVE Synthetic Forensic Evidence",
-                fixture_id=fixture_id,
+            payload = (
+                build_fragmentable_pdf("STRIVE Fragmented Forensic Evidence", fixture_id)
+                if fragmentable
+                else build_valid_pdf(title_text="STRIVE Synthetic Forensic Evidence", fixture_id=fixture_id)
             )
             samples.append(("PDF", f"{fixture_id}_sample_{idx}.pdf", payload))
+        elif ftype == "GIF":
+            samples.append(("GIF", f"{fixture_id}_sample_{idx}.gif", build_valid_gif(seed=idx + 1)))
+        elif ftype == "BMP":
+            samples.append(("BMP", f"{fixture_id}_sample_{idx}.bmp", build_valid_bmp(seed=idx + 2)))
+        elif ftype == "ZIP":
+            samples.append(("ZIP", f"{fixture_id}_sample_{idx}.zip", build_valid_zip(fixture_id)))
+        elif ftype == "DOCX":
+            samples.append(
+                ("DOCX", f"{fixture_id}_sample_{idx}.docx", build_valid_docx("STRIVE Synthetic Exhibit", fixture_id))
+            )
+        elif ftype == "SQLITE":
+            samples.append(("SQLITE", f"{fixture_id}_sample_{idx}.db", build_valid_sqlite(fixture_id)))
+        elif ftype == "MP4":
+            samples.append(("MP4", f"{fixture_id}_sample_{idx}.mp4", build_valid_mp4(fixture_id)))
+        elif ftype == "EML":
+            samples.append(("EML", f"{fixture_id}_sample_{idx}.eml", build_valid_eml(fixture_id)))
+        elif ftype == "PE":
+            samples.append(("PE", f"{fixture_id}_sample_{idx}.exe.bin", build_valid_pe()))
     return samples
+
+
+def _split_payload_for_fragmentation(ftype: str, payload: bytes) -> list[bytes]:
+    """Splits a payload into 2-3 clean fragments at format-aligned or sector-aligned points."""
+    if len(payload) < 1024:
+        mid = len(payload) // 2
+        return [payload[:mid], payload[mid:]]
+
+    if ftype == "PNG":
+        # Split cleanly at IDAT chunk boundaries so chunks remain structurally intact across clusters
+        pos = 8
+        chunk_spans: list[tuple[int, int, bytes]] = []
+        while pos + 12 <= len(payload):
+            ln = int.from_bytes(payload[pos : pos + 4], "big")
+            ctype = payload[pos + 4 : pos + 8]
+            end = pos + 12 + ln
+            chunk_spans.append((pos, end, ctype))
+            pos = end
+        if len(chunk_spans) >= 4:
+            split1 = chunk_spans[len(chunk_spans) // 2][0]
+            if len(chunk_spans) >= 6:
+                split1 = chunk_spans[2][0]
+                split2 = chunk_spans[len(chunk_spans) - 2][0]
+                return [payload[:split1], payload[split1:split2], payload[split2:]]
+            return [payload[:split1], payload[split1:]]
+
+    if ftype == "JPEG":
+        # Split strictly on 512-byte sector boundaries (realistic cluster fragmentation)
+        if len(payload) >= 2560:
+            return [payload[:1024], payload[1024:2048], payload[2048:]]
+        if len(payload) >= 1280:
+            return [payload[:1024], payload[1024:]]
+        mid = len(payload) // 2
+        return [payload[:mid], payload[mid:]]
+
+    if ftype == "PDF":
+        # Split cleanly between objects and xref/trailer
+        xref_idx = payload.find(b"xref\n")
+        mid_obj = payload.find(b"4 0 obj")
+        if mid_obj > 128 and xref_idx > mid_obj + 128:
+            return [payload[:mid_obj], payload[mid_obj:xref_idx], payload[xref_idx:]]
+
+    third = max(256, len(payload) // 3)
+    if len(payload) >= 1536:
+        return [payload[:third], payload[third : third * 2], payload[third * 2 :]]
+    half = len(payload) // 2
+    return [payload[:half], payload[half:]]
 
 
 def generate_synthetic_fixture(
@@ -134,6 +247,7 @@ def generate_synthetic_fixture(
     fixture_id: object,
     image_size_kb: object = 512,
     file_types: object = None,
+    layout: object = "contiguous",
 ) -> dict:
     clean_case_id = validate_case_id(case_id)
     clean_fixture_id = validate_fixture_id(fixture_id)
@@ -141,6 +255,9 @@ def generate_synthetic_fixture(
     clean_types = validate_file_types(
         file_types if file_types is not None else ["JPEG", "PNG", "PDF"]
     )
+    if not isinstance(layout, str) or layout.strip().lower() not in ALLOWED_LAYOUTS:
+        raise InvalidInput(f"Unsupported fixture layout '{layout}'. Allowed: {', '.join(ALLOWED_LAYOUTS)}")
+    clean_layout = layout.strip().lower()
 
     with get_connection(db_path) as conn:
         case_row = conn.execute(
@@ -176,61 +293,161 @@ def generate_synthetic_fixture(
             f"Fixture files for '{clean_fixture_id}' already exist inside evidence_images"
         )
 
-    samples = _build_samples(clean_fixture_id, clean_types)
-    total_payload_bytes = sum(len(s[2]) for s in samples)
-    target_bytes = clean_size_kb * 1024
-    # Ensure room for header + sector-aligned gaps around payloads
-    min_required = 4096 + total_payload_bytes + (len(samples) * 4096)
-    image_size_bytes = max(target_bytes, ((min_required + 511) // 512) * 512)
-
-    image_buf = _make_sanitized_noise(image_size_bytes)
-
-    # Write synthetic non-physical header at offset 0
-    header_banner = (
-        f"STRIVE-SYNTHETIC-EVIDENCE-V1|FIXTURE={clean_fixture_id}|NOT_A_PHYSICAL_DISK\n"
-    ).encode("ascii")
-    image_buf[0 : len(header_banner)] = header_banner
-
-    # Insert deliberate zero-filled sector block near start (realistic empty slack)
-    zero_block_start = 512
-    zero_block_len = min(1536, image_size_bytes - zero_block_start)
-    image_buf[zero_block_start : zero_block_start + zero_block_len] = b"\x00" * zero_block_len
-
-    # Distribute samples across distinct 512-byte-aligned offsets with varied gaps
-    usable_start = 4096
-    usable_span = image_size_bytes - usable_start - total_payload_bytes - 1024
-    slot_gap = max(2048, usable_span // (len(samples) + 1))
-
-    cursor = usable_start
-    embedded_entries: list[dict] = []
-    for idx, (ftype, orig_name, payload) in enumerate(samples):
-        # Add realistic varied sector padding + zero padding directly before sample
-        extra_sectors = ((idx + 1) * 512) % 2048
-        aligned_offset = ((cursor + extra_sectors + 511) // 512) * 512
-        if aligned_offset + len(payload) > image_size_bytes:
-            aligned_offset = image_size_bytes - len(payload) - 512
-            aligned_offset = (aligned_offset // 512) * 512
-
-        # Zero-pad 64 bytes immediately preceding the sample to vary gap structure
-        if aligned_offset >= 64:
-            image_buf[aligned_offset - 64 : aligned_offset] = b"\x00" * 64
-
-        end_offset = aligned_offset + len(payload)
-        image_buf[aligned_offset:end_offset] = payload
-
-        embedded_entries.append(
-            {
-                "file_type": ftype,
-                "original_filename": orig_name,
-                "start_offset": aligned_offset,
-                "end_offset": end_offset,
-                "file_size": len(payload),
-                "sha256": sha256_bytes(payload),
-            }
+    is_fragmented_layout = clean_layout in ("fragmented", "fragmented_shuffled")
+    if clean_layout in ("fat32", "fat32_quick_format"):
+        raw_bytes, fs_embedded = build_synthetic_fat32_disk_image(
+            clean_fixture_id,
+            size_kb=clean_size_kb,
+            quick_formatted=(clean_layout == "fat32_quick_format"),
         )
-        cursor = end_offset + slot_gap
+        embedded_entries = []
+        for entry in fs_embedded:
+            slice_bytes = raw_bytes[entry["start_offset"] : entry["end_offset"]]
+            embedded_entries.append(
+                {
+                    **entry,
+                    "is_fragmented": False,
+                    "fragments": [
+                        {
+                            "seq_index": 0,
+                            "start_offset": entry["start_offset"],
+                            "end_offset": entry["end_offset"],
+                            "length": entry["file_size"],
+                            "sha256": sha256_bytes(slice_bytes),
+                        }
+                    ],
+                    "sha256": sha256_bytes(slice_bytes),
+                }
+            )
+    else:
+        samples = _build_samples(clean_fixture_id, clean_types, fragmentable=is_fragmented_layout)
+        total_payload_bytes = sum(len(s[2]) for s in samples)
+        target_bytes = clean_size_kb * 1024
+        min_required = 4096 + total_payload_bytes + (len(samples) * (12288 if is_fragmented_layout else 4096))
+        image_size_bytes = max(target_bytes, ((min_required + 511) // 512) * 512)
 
-    raw_bytes = bytes(image_buf)
+        image_buf = _make_sanitized_noise(image_size_bytes)
+
+        header_banner = (
+            f"STRIVE-SYNTHETIC-EVIDENCE-V1|FIXTURE={clean_fixture_id}|LAYOUT={clean_layout}|NOT_A_PHYSICAL_DISK\n"
+        ).encode("ascii")
+        image_buf[0 : len(header_banner)] = header_banner
+
+        zero_block_start = 512
+        zero_block_len = min(1536, image_size_bytes - zero_block_start)
+        image_buf[zero_block_start : zero_block_start + zero_block_len] = b"\x00" * zero_block_len
+
+        embedded_entries = []
+        if not is_fragmented_layout:
+            usable_start = 4096
+            usable_span = image_size_bytes - usable_start - total_payload_bytes - 1024
+            slot_gap = max(2048, usable_span // (len(samples) + 1))
+            cursor = usable_start
+            for idx, (ftype, orig_name, payload) in enumerate(samples):
+                extra_sectors = ((idx + 1) * 512) % 2048
+                aligned_offset = ((cursor + extra_sectors + 511) // 512) * 512
+                if aligned_offset + len(payload) > image_size_bytes:
+                    aligned_offset = image_size_bytes - len(payload) - 512
+                    aligned_offset = (aligned_offset // 512) * 512
+
+                if aligned_offset >= 64:
+                    image_buf[aligned_offset - 64 : aligned_offset] = b"\x00" * 64
+
+                end_offset = aligned_offset + len(payload)
+                image_buf[aligned_offset:end_offset] = payload
+                slack_end = min(image_size_bytes, end_offset + 64)
+                image_buf[end_offset:slack_end] = b"\x00" * (slack_end - end_offset)
+                p_hash = sha256_bytes(payload)
+                embedded_entries.append(
+                    {
+                        "file_type": ftype,
+                        "original_filename": orig_name,
+                        "start_offset": aligned_offset,
+                        "end_offset": end_offset,
+                        "file_size": len(payload),
+                        "is_fragmented": False,
+                        "fragments": [
+                            {
+                                "seq_index": 0,
+                                "start_offset": aligned_offset,
+                                "end_offset": end_offset,
+                                "length": len(payload),
+                                "sha256": p_hash,
+                            }
+                        ],
+                        "sha256": p_hash,
+                    }
+                )
+                cursor = end_offset + slot_gap
+        else:
+            # Split every sample into 2-3 non-contiguous fragments separated by noise gaps;
+            # in 'fragmented_shuffled' layout, interleave/reorder continuation fragments across disk!
+            split_samples = [
+                (ftype, orig_name, payload, _split_payload_for_fragmentation(ftype, payload))
+                for ftype, orig_name, payload in samples
+            ]
+            placement_queue: list[tuple[int, int, bytes]] = []
+            if clean_layout == "fragmented_shuffled":
+                # Emit headers first, then reverse-order middle chunks, then tails to test out-of-order reconstruction
+                for s_idx, (_, _, _, frags) in enumerate(split_samples):
+                    placement_queue.append((s_idx, 0, frags[0]))
+                for s_idx in reversed(range(len(split_samples))):
+                    frags = split_samples[s_idx][3]
+                    if len(frags) >= 3:
+                        placement_queue.append((s_idx, 1, frags[1]))
+                for s_idx, (_, _, _, frags) in enumerate(split_samples):
+                    if len(frags) == 2:
+                        placement_queue.append((s_idx, 1, frags[1]))
+                    elif len(frags) >= 3:
+                        placement_queue.append((s_idx, 2, frags[2]))
+            else:
+                # Interleave File A Frag0, File B Frag0, File A Frag1... (in-order non-contiguous)
+                max_f = max(len(x[3]) for x in split_samples)
+                for f_seq in range(max_f):
+                    for s_idx, (_, _, _, frags) in enumerate(split_samples):
+                        if f_seq < len(frags):
+                            placement_queue.append((s_idx, f_seq, frags[f_seq]))
+
+            total_frag_bytes = sum(len(x[2]) for x in placement_queue)
+            usable_start = 4096
+            avail_gap = max(2048, (image_size_bytes - usable_start - total_frag_bytes - 1024) // max(1, len(placement_queue) + 1))
+            cursor = usable_start
+            frag_records_by_sample: dict[int, list[dict]] = {i: [] for i in range(len(split_samples))}
+
+            for s_idx, f_seq, frag_bytes in placement_queue:
+                aligned = ((cursor + 511) // 512) * 512
+                if aligned + len(frag_bytes) > image_size_bytes:
+                    raise InvalidInput("Fragmented image size too small for requested payloads; increase image_size_kb")
+                end_off = aligned + len(frag_bytes)
+                image_buf[aligned:end_off] = frag_bytes
+                frag_records_by_sample[s_idx].append(
+                    {
+                        "seq_index": f_seq,
+                        "start_offset": aligned,
+                        "end_offset": end_off,
+                        "length": len(frag_bytes),
+                        "sha256": sha256_bytes(frag_bytes),
+                    }
+                )
+                cursor = end_off + max(1536, (avail_gap // 512) * 512)
+
+            for s_idx, (ftype, orig_name, payload, _) in enumerate(split_samples):
+                f_recs = sorted(frag_records_by_sample[s_idx], key=lambda r: r["seq_index"])
+                embedded_entries.append(
+                    {
+                        "file_type": ftype,
+                        "original_filename": orig_name,
+                        "start_offset": f_recs[0]["start_offset"],
+                        "end_offset": f_recs[-1]["end_offset"],
+                        "file_size": len(payload),
+                        "is_fragmented": len(f_recs) > 1,
+                        "fragments": f_recs,
+                        "sha256": sha256_bytes(payload),
+                    }
+                )
+
+        raw_bytes = bytes(image_buf)
+
     image_sha256 = sha256_bytes(raw_bytes)
     created_at = datetime.now(timezone.utc).isoformat()
 
@@ -243,6 +460,8 @@ def generate_synthetic_fixture(
         "manifest_relative_path": f"evidence_images/{manifest_name}",
         "image_size_bytes": len(raw_bytes),
         "image_sha256": image_sha256,
+        "layout": clean_layout,
+        "is_fragmented": is_fragmented_layout,
         "created_at": created_at,
         "is_synthetic": True,
         "disclaimer": SYNTHETIC_IMAGE_DISCLAIMER,

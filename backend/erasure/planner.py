@@ -10,16 +10,28 @@ from backend.core.crypto import sha256_bytes, sha256_file_readonly
 from backend.core.db import get_connection, validate_case_id
 from backend.core.errors import ConflictError, InvalidInput, NotFound, SafetyViolation
 from backend.core.safety import SSD_DISCLOSURE_TEXT, SandboxGuard
-from backend.fixtures.sample_builders import build_valid_pdf, build_valid_png
+from backend.erasure.standards import resolve_standards_profile
+from backend.fixtures.sample_builders import (
+    build_fragmentable_pdf,
+    build_valid_docx,
+    build_valid_jpeg,
+    build_valid_pdf,
+    build_valid_png,
+)
 
 TARGET_FILENAME_PATTERN = re.compile(r"^[A-Za-z0-9._-]{3,80}$")
-ALLOWED_CONTENT_TYPES = ("TEXT", "PNG", "PDF", "BINARY")
+ALLOWED_CONTENT_TYPES = ("TEXT", "PNG", "PDF", "BINARY", "JPEG", "DOCX")
 
 ERASURE_METHODS: dict[str, dict] = {
     "ZERO_FILL": {
-        "label": "Zero Fill (1-Pass 0x00)",
+        "label": "Zero Fill (1-Pass 0x00 / NIST Clear)",
         "passes": 1,
         "pass_descriptions": ["Pass 1: Overwrite all bytes with 0x00, flush & fsync"],
+    },
+    "NIST_CLEAR": {
+        "label": "NIST SP 800-88 Clear (1-Pass 0x00 + Verify)",
+        "passes": 1,
+        "pass_descriptions": ["Pass 1: Clear addressable bytes with 0x00, flush, fsync & 100% read-back verify"],
     },
     "CSPRNG_FILL": {
         "label": "CSPRNG Fill (1-Pass Secure Random)",
@@ -35,6 +47,28 @@ ERASURE_METHODS: dict[str, dict] = {
             "Pass 1: Overwrite all bytes with 0x00, flush & fsync",
             "Pass 2: Overwrite all bytes with 0xFF, flush & fsync",
             "Pass 3: Overwrite all bytes with CSPRNG bytes, flush & fsync",
+        ],
+    },
+    "DOD_3PASS": {
+        "label": "DoD 5220.22-M (3-Pass: 0x00 -> 0xFF -> CSPRNG)",
+        "passes": 3,
+        "pass_descriptions": [
+            "Pass 1: Overwrite all bytes with fixed character 0x00, flush & fsync",
+            "Pass 2: Overwrite all bytes with complement 0xFF, flush & fsync",
+            "Pass 3: Overwrite all bytes with CSPRNG random bytes, flush, fsync & verify",
+        ],
+    },
+    "GUTMANN_7PASS": {
+        "label": "Extended 7-Pass Deterministic + CSPRNG",
+        "passes": 7,
+        "pass_descriptions": [
+            "Pass 1: 0x55 pattern",
+            "Pass 2: 0xAA pattern",
+            "Pass 3: 0x92 pattern",
+            "Pass 4: 0x49 pattern",
+            "Pass 5: 0x24 pattern",
+            "Pass 6: 0x00 clear",
+            "Pass 7: CSPRNG random + read-back verification",
         ],
     },
 }
@@ -121,10 +155,29 @@ def generate_registered_wipe_target(
     if target_bytes == 0:
         payload = b""
     elif clean_ctype == "PNG":
+        import struct as _st
+        import zlib as _zl
+
         base = build_valid_png(seed=7, width=32, height=32)
+        # Inject synthetic tEXt metadata chunk right before IEND so metadata scrubbing can clean it
+        txt_data = b"Author\x00Examiner Alex Rivera - STRIVE Lab Confidential"
+        txt_chunk = _st.pack(">I", len(txt_data)) + b"tEXt" + txt_data + _st.pack(">I", _zl.crc32(b"tEXt" + txt_data) & 0xFFFFFFFF)
+        iend_pos = base.rfind(b"\x00\x00\x00\x00IEND")
+        enriched = (base[:iend_pos] + txt_chunk + base[iend_pos:]) if iend_pos != -1 else base
+        payload = enriched if len(enriched) >= target_bytes else enriched + (b"\x00" * (target_bytes - len(enriched)))
+    elif clean_ctype == "JPEG":
+        import struct as _st
+
+        base = build_valid_jpeg(seed=9, blocks_per_side=12)
+        exif_payload = b"Exif\x00\x00MM\x00*\x00\x00\x00\x08\x00\x00\x00\x00STRIVE-CAMERA-GPS-EXIF-SAMPLE"
+        app1 = b"\xFF\xE1" + _st.pack(">H", len(exif_payload) + 2) + exif_payload
+        enriched = base[:2] + app1 + base[2:]
+        payload = enriched if len(enriched) >= target_bytes else enriched + (b"\x00" * (target_bytes - len(enriched)))
+    elif clean_ctype == "DOCX":
+        base = build_valid_docx("STRIVE Synthetic Wipe Document", target_id)
         payload = base if len(base) >= target_bytes else base + (b"\x00" * (target_bytes - len(base)))
     elif clean_ctype == "PDF":
-        base = build_valid_pdf("STRIVE Synthetic Wipe Target", target_id)
+        base = build_fragmentable_pdf("STRIVE Synthetic Wipe Target", target_id, line_count=8)
         payload = base if len(base) >= target_bytes else base + (b"\n%PADDING\n" * ((target_bytes - len(base)) // 10 + 1))[: target_bytes - len(base)]
     elif clean_ctype == "BINARY":
         payload = secrets.token_bytes(target_bytes)
@@ -240,10 +293,14 @@ def create_erasure_plan(
     case_id: object,
     target_path_or_id: object,
     method: object,
+    standards_profile: object = None,
 ) -> dict:
     """Creates a non-destructive dry-run erasure plan for an approved registered wipe target."""
     clean_case_id = validate_case_id(case_id)
     clean_method = _validate_method(method)
+    profile = resolve_standards_profile(
+        clean_method, standards_profile if isinstance(standards_profile, str) else None
+    )
 
     if not isinstance(target_path_or_id, str) or not target_path_or_id.strip():
         raise InvalidInput("target is required")
@@ -291,9 +348,9 @@ def create_erasure_plan(
             """
             INSERT INTO erasure_plans (
                 plan_id, case_id, target_id, relative_path,
-                method, file_size, original_sha256, status, created_at
+                method, file_size, original_sha256, status, standards_profile, created_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?)
             """,
             (
                 plan_id,
@@ -303,6 +360,7 @@ def create_erasure_plan(
                 clean_method,
                 file_size,
                 original_sha256,
+                profile,
                 now,
             ),
         )
@@ -329,6 +387,7 @@ def create_erasure_plan(
         "filename": reg_row["filename"],
         "relative_path": reg_row["relative_path"],
         "method": clean_method,
+        "standards_profile": profile,
         "method_label": method_meta["label"],
         "passes": method_meta["passes"],
         "pass_descriptions": method_meta["pass_descriptions"],

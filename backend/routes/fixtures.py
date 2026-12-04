@@ -34,6 +34,7 @@ def generate_fixture_endpoint():
         fixture_id=payload.get("fixture_id"),
         image_size_kb=payload.get("image_size_kb", 512),
         file_types=payload.get("file_types", ["JPEG", "PNG", "PDF"]),
+        layout=payload.get("layout", "contiguous"),
     )
     return jsonify(result), 201
 

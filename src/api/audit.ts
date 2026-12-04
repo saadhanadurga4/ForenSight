@@ -1,7 +1,9 @@
 import { apiFetch } from "./client";
 import type {
+  AuditCheckpoint,
   AuditLogEntry,
   AuditVerificationResult,
+  CheckpointVerifyResult,
 } from "../types/forensics";
 
 export async function getCaseAuditLogs(
@@ -33,5 +35,16 @@ export async function addCaseAuditNote(
       body: JSON.stringify({ description }),
     }
   );
+}
+
+export async function createAuditCheckpoint(): Promise<AuditCheckpoint> {
+  return apiFetch<AuditCheckpoint>("/api/audit/checkpoints", {
+    method: "POST",
+    body: JSON.stringify({}),
+  });
+}
+
+export async function verifyAuditCheckpoints(): Promise<CheckpointVerifyResult> {
+  return apiFetch<CheckpointVerifyResult>("/api/audit/checkpoints");
 }
 

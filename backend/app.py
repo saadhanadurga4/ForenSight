@@ -7,16 +7,20 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 from flask import Flask, g, jsonify, request, send_from_directory
+from urllib.parse import urlparse
 
 from backend.core import auth
 from backend.core.db import init_db
-from backend.core.errors import AppError
+from backend.core.errors import AppError, ForbiddenError
 from backend.core.safety import SandboxGuard
 from backend.routes.audit import audit_bp
 from backend.routes.auth import auth_bp
 from backend.routes.cases import cases_bp
+from backend.routes.devices import devices_bp
 from backend.routes.erasure import erasure_bp
+from backend.routes.filesystems import filesystems_bp
 from backend.routes.fixtures import fixtures_bp
+from backend.routes.jobs import jobs_bp
 from backend.routes.recovery import recovery_bp
 from backend.routes.reports import reports_bp
 from backend.routes.safety import safety_bp
@@ -40,6 +44,7 @@ def create_app(
     dist_dir = project_root / "dist"
     resolved_sandbox = sandbox_root if sandbox_root is not None else (project_root / "sandbox_workspace")
     resolved_db = db_path if db_path is not None else (project_root / "data" / "forensics.db")
+    resolved_keys = resolved_db.parent / "keys"
 
     app = Flask(
         __name__,
@@ -50,6 +55,7 @@ def create_app(
     init_db(resolved_db)
     app.config["SANDBOX_GUARD"] = sandbox_guard
     app.config["DB_PATH"] = resolved_db
+    app.config["KEYS_DIR"] = resolved_keys
     app.config["PROJECT_ROOT"] = project_root
     app.config["SESSION_TTL_SECONDS"] = session_ttl_seconds
     app.config["MAX_CONTENT_LENGTH"] = 16 * 1024 * 1024
@@ -62,11 +68,28 @@ def create_app(
     app.register_blueprint(erasure_bp)
     app.register_blueprint(recovery_bp)
     app.register_blueprint(reports_bp)
+    app.register_blueprint(jobs_bp)
+    app.register_blueprint(filesystems_bp)
+    app.register_blueprint(devices_bp)
 
     @app.before_request
-    def enforce_api_authentication():
+    def enforce_api_authentication_and_csrf():
         if not request.path.startswith("/api/"):
             return None
+
+        # CSRF defense: reject cross-site browser requests on state-changing API calls
+        if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+            sec_site = (request.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if sec_site == "cross-site":
+                raise ForbiddenError("Cross-site state-changing API requests are forbidden (CSRF)")
+            origin = (request.headers.get("Origin") or "").strip()
+            if origin:
+                parsed_origin = urlparse(origin)
+                expected_host = request.host.split(":")[0].lower()
+                origin_host = (parsed_origin.hostname or "").lower()
+                if origin_host and origin_host != expected_host and origin_host not in ("127.0.0.1", "localhost"):
+                    raise ForbiddenError("Cross-origin API request rejected (CSRF policy)")
+
         if (request.method, request.path) in _PUBLIC_API_ROUTES:
             return None
 

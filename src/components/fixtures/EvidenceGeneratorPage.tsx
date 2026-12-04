@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
-import { Database, Eye, Loader2, RefreshCw } from "lucide-react";
+import { Database, Eye, HardDrive, Loader2, RefreshCw } from "lucide-react";
+import { inspectFixtureFilesystem } from "../../api/filesystems";
 import {
   generateFixture,
   getFixtureManifest,
@@ -7,6 +8,8 @@ import {
 } from "../../api/fixtures";
 import type {
   EmbeddedSampleManifest,
+  FilesystemInspectionResult,
+  FixtureLayout,
   FixtureManifest,
   FixtureSampleType,
   FixtureSummary,
@@ -35,7 +38,27 @@ const SIZE_OPTIONS = [
   { label: "5 MB (5,120 KB)", kb: 5120 },
 ];
 
-const SAMPLE_OPTIONS: FixtureSampleType[] = ["JPEG", "PNG", "PDF"];
+const SAMPLE_OPTIONS: FixtureSampleType[] = [
+  "JPEG",
+  "PNG",
+  "PDF",
+  "GIF",
+  "BMP",
+  "ZIP",
+  "DOCX",
+  "SQLITE",
+  "MP4",
+  "EML",
+  "PE",
+];
+
+const LAYOUT_OPTIONS: { value: FixtureLayout; label: string }[] = [
+  { value: "contiguous", label: "Contiguous Raw Image" },
+  { value: "fragmented", label: "Fragmented Clusters (In-Order)" },
+  { value: "fragmented_shuffled", label: "Fragmented & Shuffled Clusters" },
+  { value: "fat32", label: "MBR + FAT32 Volume (Live & Deleted)" },
+  { value: "fat32_quick_format", label: "FAT32 Quick-Formatted (Cleared FAT)" },
+];
 
 export function EvidenceGeneratorPage({
   activeCase,
@@ -45,6 +68,7 @@ export function EvidenceGeneratorPage({
 
   const [fixtureId, setFixtureId] = useState("");
   const [imageSizeKb, setImageSizeKb] = useState<number>(512);
+  const [layout, setLayout] = useState<FixtureLayout>("contiguous");
   const [selectedTypes, setSelectedTypes] = useState<FixtureSampleType[]>([
     "JPEG",
     "PNG",
@@ -58,6 +82,9 @@ export function EvidenceGeneratorPage({
     null
   );
   const [loadingManifest, setLoadingManifest] = useState(false);
+  const [fsInspection, setFsInspection] =
+    useState<FilesystemInspectionResult | null>(null);
+  const [inspectingFs, setInspectingFs] = useState(false);
 
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
@@ -80,6 +107,7 @@ export function EvidenceGeneratorPage({
 
   useEffect(() => {
     setActiveManifest(null);
+    setFsInspection(null);
     setSuccessMsg(null);
     setErrorMsg(null);
     refreshFixtures(selectedCaseId);
@@ -117,8 +145,10 @@ export function EvidenceGeneratorPage({
         fixture_id: fixtureId,
         image_size_kb: imageSizeKb,
         file_types: selectedTypes,
+        layout,
       });
       setActiveManifest(resp.manifest);
+      setFsInspection(null);
       setSuccessMsg(
         `Generated ${resp.manifest.image_name} (${resp.manifest.image_size_bytes.toLocaleString()} bytes) · Audit ${resp.audit_log_id}.`
       );
@@ -134,6 +164,7 @@ export function EvidenceGeneratorPage({
   async function handleInspectFixture(id: string) {
     setErrorMsg(null);
     setLoadingManifest(true);
+    setFsInspection(null);
     try {
       const manifest = await getFixtureManifest(id);
       setActiveManifest(manifest);
@@ -141,6 +172,19 @@ export function EvidenceGeneratorPage({
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
       setLoadingManifest(false);
+    }
+  }
+
+  async function handleInspectFilesystem(id: string) {
+    setErrorMsg(null);
+    setInspectingFs(true);
+    try {
+      const fs = await inspectFixtureFilesystem(id);
+      setFsInspection(fs);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setInspectingFs(false);
     }
   }
 
@@ -215,10 +259,11 @@ export function EvidenceGeneratorPage({
     },
     {
       key: "offsets",
-      header: "Byte Range",
+      header: "Byte Range / Fragments",
       render: (m) => (
         <span className="font-mono text-[#334155]">
-          {m.start_offset} .. {m.end_offset} (0x{m.start_offset.toString(16)})
+          {m.start_offset} .. {m.end_offset}
+          {m.is_fragmented && m.fragments ? ` (${m.fragments.length} frags)` : ""}
         </span>
       ),
     },
@@ -307,10 +352,45 @@ export function EvidenceGeneratorPage({
             </div>
 
             <div>
-              <span className="block text-xs font-medium text-[#334155] mb-1.5">
-                Embedded Valid Sample Payloads *
-              </span>
-              <div className="flex flex-wrap gap-2">
+              <label className="block text-xs font-medium text-[#334155] mb-1">
+                Disk Layout / Filesystem Mode
+              </label>
+              <select
+                value={layout}
+                onChange={(e) => setLayout(e.target.value as FixtureLayout)}
+                className="w-full rounded border border-[#CBD5E1] bg-white px-2.5 py-1.5 text-xs text-[#0F172A]"
+              >
+                {LAYOUT_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <div className="flex items-center justify-between mb-1.5">
+                <span className="text-xs font-medium text-[#334155]">
+                  Embedded Sample Payloads *
+                </span>
+                <div className="flex gap-2 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedTypes(["JPEG", "PNG", "PDF"])}
+                    className="text-[#1D4ED8] hover:underline"
+                  >
+                    Core 3
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedTypes([...SAMPLE_OPTIONS])}
+                    className="text-[#1D4ED8] hover:underline"
+                  >
+                    All 11
+                  </button>
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
                 {SAMPLE_OPTIONS.map((ftype) => {
                   const checked = selectedTypes.includes(ftype);
                   return (
@@ -403,6 +483,25 @@ export function EvidenceGeneratorPage({
                     : "Loading Manifest..."
                 }
                 subtitle={activeManifest?.manifest_relative_path}
+                actions={
+                  activeManifest && (
+                    <button
+                      type="button"
+                      disabled={inspectingFs}
+                      onClick={() =>
+                        handleInspectFilesystem(activeManifest.fixture_id)
+                      }
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[#CBD5E1] bg-white hover:bg-[#F1F5F9] text-xs font-medium text-[#0F172A]"
+                    >
+                      <HardDrive className="w-3.5 h-3.5 text-[#1D4ED8]" />
+                      <span>
+                        {inspectingFs
+                          ? "Parsing..."
+                          : "Inspect Partition / Filesystem"}
+                      </span>
+                    </button>
+                  )
+                }
               />
 
               {loadingManifest ? (
@@ -435,6 +534,74 @@ export function EvidenceGeneratorPage({
                       rowKey={(m) => m.original_filename}
                       maxHeightClass="max-h-[220px]"
                     />
+
+                    {fsInspection && (
+                      <div className="rounded border border-[#BFDBFE] bg-[#F8FAFC] p-3 space-y-2 text-xs">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-semibold text-[#0F172A]">
+                            Read-Only Partition & Filesystem Inspection
+                          </span>
+                          <StatusPill tone="info">
+                            Scheme: {fsInspection.partition_scheme}
+                          </StatusPill>
+                        </div>
+                        {fsInspection.filesystems.map((fs) => (
+                          <div
+                            key={`${fs.partition_index}-${fs.filesystem}`}
+                            className="rounded border border-[#E2E8F0] bg-white p-2.5 space-y-1.5"
+                          >
+                            <div className="flex flex-wrap items-center justify-between text-[11px]">
+                              <span className="font-mono font-semibold text-[#0F172A]">
+                                Partition #{fs.partition_index} · {fs.filesystem} ({fs.volume_label || "Container"})
+                              </span>
+                              <span className="font-mono text-[#64748B]">
+                                Offset {fs.byte_offset} B · Cluster {fs.cluster_size ?? fs.block_size ?? "N/A"} B
+                              </span>
+                            </div>
+                            {fs.entries.length > 0 ? (
+                              <div className="max-h-36 overflow-y-auto border border-[#F1F5F9] rounded">
+                                <table className="w-full text-left text-[11px] font-mono">
+                                  <thead className="bg-[#F8FAFC] text-[#64748B]">
+                                    <tr>
+                                      <th className="px-2 py-1">Entry Name</th>
+                                      <th className="px-2 py-1">State</th>
+                                      <th className="px-2 py-1">Size</th>
+                                      <th className="px-2 py-1">Cluster / Offset</th>
+                                    </tr>
+                                  </thead>
+                                  <tbody className="divide-y divide-[#F1F5F9]">
+                                    {fs.entries.map((ent, idx) => (
+                                      <tr key={`${ent.name}-${idx}`}>
+                                        <td className="px-2 py-1 text-[#0F172A]">
+                                          {ent.name}
+                                        </td>
+                                        <td className="px-2 py-1">
+                                          <StatusPill
+                                            tone={ent.deleted ? "warning" : "success"}
+                                          >
+                                            {ent.deleted ? "DELETED (0xE5)" : "ACTIVE"}
+                                          </StatusPill>
+                                        </td>
+                                        <td className="px-2 py-1 text-[#334155]">
+                                          {ent.size_bytes ?? "—"} B
+                                        </td>
+                                        <td className="px-2 py-1 text-[#64748B]">
+                                          #{ent.first_cluster} ({ent.data_offset ?? "—"})
+                                        </td>
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
+                              </div>
+                            ) : (
+                              <div className="text-[11px] text-[#64748B]">
+                                No root directory entries parsed (raw or quick-formatted allocation table; use raw signature carving in File Recovery).
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </>
                 )
               )}

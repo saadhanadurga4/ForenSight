@@ -245,11 +245,13 @@ def test_disabled_account_and_password_change_enforcement(tmp_path: Path):
     )
     for method, path in [
         ("GET", "/api/cases"),
+        ("GET", "/api/auth/events"),
         ("GET", "/api/audit/verify"),
         ("GET", "/api/recovery/evidence"),
         ("GET", "/api/erasure/targets"),
     ]:
         assert secondary_client.open(path, method=method).status_code == 401
+    assert client.get("/api/auth/events").status_code == 401
 
     # Database must reflect revoked=1 and non-null revoked_at for all sessions
     with sqlite3.connect(str(db_file)) as conn:

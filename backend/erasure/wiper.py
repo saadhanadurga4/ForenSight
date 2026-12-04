@@ -16,13 +16,26 @@ WIPE_CHUNK_SIZE = 64 * 1024
 
 
 def _pass_sequence(method: str) -> list[str]:
-    if method == "ZERO_FILL":
+    if method in ("ZERO_FILL", "NIST_CLEAR"):
         return ["ZERO"]
     if method == "CSPRNG_FILL":
         return ["CSPRNG"]
-    if method == "THREE_PASS":
+    if method in ("THREE_PASS", "DOD_3PASS"):
         return ["ZERO", "ONE", "CSPRNG"]
+    if method == "GUTMANN_7PASS":
+        return ["FILL_55", "FILL_AA", "FILL_92", "FILL_49", "FILL_24", "ZERO", "CSPRNG"]
     raise InvalidInput(f"Unsupported erasure method: {method}")
+
+
+_FIXED_BYTE_PASSES = {
+    "ZERO": 0x00,
+    "ONE": 0xFF,
+    "FILL_55": 0x55,
+    "FILL_AA": 0xAA,
+    "FILL_92": 0x92,
+    "FILL_49": 0x49,
+    "FILL_24": 0x24,
+}
 
 
 def _write_chunked_pass(fh, total_size: int, pass_kind: str) -> str:
@@ -31,17 +44,17 @@ def _write_chunked_pass(fh, total_size: int, pass_kind: str) -> str:
     hasher = hashlib.sha256()
     remaining = total_size
 
-    zero_block = b"\x00" * min(WIPE_CHUNK_SIZE, max(1, total_size)) if pass_kind == "ZERO" else None
-    one_block = b"\xFF" * min(WIPE_CHUNK_SIZE, max(1, total_size)) if pass_kind == "ONE" else None
+    fill_byte = _FIXED_BYTE_PASSES.get(pass_kind)
+    fixed_block = (
+        bytes([fill_byte]) * min(WIPE_CHUNK_SIZE, max(1, total_size))
+        if fill_byte is not None
+        else None
+    )
 
     while remaining > 0:
         chunk_len = min(WIPE_CHUNK_SIZE, remaining)
-        if pass_kind == "ZERO":
-            assert zero_block is not None
-            chunk = zero_block[:chunk_len]
-        elif pass_kind == "ONE":
-            assert one_block is not None
-            chunk = one_block[:chunk_len]
+        if fixed_block is not None:
+            chunk = fixed_block[:chunk_len]
         elif pass_kind == "CSPRNG":
             chunk = secrets.token_bytes(chunk_len)
         else:
@@ -135,6 +148,8 @@ def execute_erasure_plan(
     plan_id: object,
     confirmed: object,
     confirm_filename: object,
+    unlink_after_wipe: object = False,
+    rename_obfuscate: object = False,
 ) -> dict:
     """Executes an approved dry-run plan with TOCTOU guards, fsync, read-back verification, and audit logging."""
     if not isinstance(plan_id, str) or not plan_id.strip():
@@ -148,7 +163,10 @@ def execute_erasure_plan(
         plan = conn.execute(
             """
             SELECT p.plan_id, p.case_id, p.target_id, p.relative_path, p.method,
-                   p.file_size, p.original_sha256, p.status, t.filename
+                   p.file_size, p.original_sha256, p.status,
+                   COALESCE(p.standards_profile, 'CONTROLLED_OVERWRITE') AS standards_profile,
+                   COALESCE(p.target_kind, 'FILE') AS target_kind,
+                   t.filename
             FROM erasure_plans p
             JOIN registered_wipe_targets t ON t.target_id = p.target_id
             WHERE p.plan_id = ?
@@ -246,6 +264,22 @@ def execute_erasure_plan(
         if not readback_ok:
             raise IOError(verification_detail)
 
+        did_unlink = False
+        if bool(unlink_after_wipe):
+            cur_path = canon_path
+            if bool(rename_obfuscate):
+                obf_name = f".wiped_{uuid.uuid4().hex[:12]}"
+                obf_path = canon_path.parent / obf_name
+                os.replace(cur_path, obf_path)
+                cur_path = obf_path
+            with open(cur_path, "r+b") as tfh:
+                tfh.truncate(0)
+                tfh.flush()
+                os.fsync(tfh.fileno())
+            cur_path.unlink()
+            did_unlink = True
+            verification_detail += " Optional rename+truncate+unlink completed."
+
     except Exception as exc:
         error_message = str(exc)
         completed_at = datetime.now(timezone.utc).isoformat()
@@ -314,9 +348,10 @@ def execute_erasure_plan(
                 operation_id, plan_id, case_id, target_id, relative_path,
                 method, file_size, original_sha256, final_sha256,
                 passes_completed, readback_verified, verification_detail,
-                status, error_message, started_at, completed_at
+                status, error_message, standards_profile, target_kind, unlinked,
+                started_at, completed_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 'COMPLETED', NULL, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 'COMPLETED', NULL, ?, ?, ?, ?, ?)
             """,
             (
                 operation_id,
@@ -330,6 +365,9 @@ def execute_erasure_plan(
                 final_sha256,
                 passes_completed,
                 verification_detail,
+                plan["standards_profile"],
+                plan["target_kind"],
+                1 if did_unlink else 0,
                 started_at,
                 completed_at,
             ),
@@ -368,6 +406,9 @@ def execute_erasure_plan(
         "final_sha256": final_sha256,
         "passes_completed": passes_completed,
         "readback_verified": True,
+        "standards_profile": plan["standards_profile"],
+        "target_kind": plan["target_kind"],
+        "unlinked": did_unlink,
         "verification_detail": verification_detail,
         "status": "COMPLETED",
         "started_at": started_at,
@@ -386,7 +427,11 @@ def list_erasure_results(db_path: Path, case_id: str | None = None) -> list[dict
                 SELECT operation_id, plan_id, case_id, target_id, relative_path,
                        method, file_size, original_sha256, final_sha256,
                        passes_completed, readback_verified, verification_detail,
-                       status, error_message, started_at, completed_at
+                       status, error_message,
+                       COALESCE(standards_profile, 'CONTROLLED_OVERWRITE') AS standards_profile,
+                       COALESCE(target_kind, 'FILE') AS target_kind,
+                       COALESCE(unlinked, 0) AS unlinked,
+                       started_at, completed_at
                 FROM erasure_results
                 WHERE case_id = ?
                 ORDER BY completed_at DESC, id DESC
@@ -399,7 +444,11 @@ def list_erasure_results(db_path: Path, case_id: str | None = None) -> list[dict
                 SELECT operation_id, plan_id, case_id, target_id, relative_path,
                        method, file_size, original_sha256, final_sha256,
                        passes_completed, readback_verified, verification_detail,
-                       status, error_message, started_at, completed_at
+                       status, error_message,
+                       COALESCE(standards_profile, 'CONTROLLED_OVERWRITE') AS standards_profile,
+                       COALESCE(target_kind, 'FILE') AS target_kind,
+                       COALESCE(unlinked, 0) AS unlinked,
+                       started_at, completed_at
                 FROM erasure_results
                 ORDER BY completed_at DESC, id DESC
                 """
@@ -417,7 +466,11 @@ def get_erasure_result(db_path: Path, operation_id: str) -> dict:
             SELECT operation_id, plan_id, case_id, target_id, relative_path,
                    method, file_size, original_sha256, final_sha256,
                    passes_completed, readback_verified, verification_detail,
-                   status, error_message, started_at, completed_at
+                   status, error_message,
+                   COALESCE(standards_profile, 'CONTROLLED_OVERWRITE') AS standards_profile,
+                   COALESCE(target_kind, 'FILE') AS target_kind,
+                   COALESCE(unlinked, 0) AS unlinked,
+                   started_at, completed_at
             FROM erasure_results
             WHERE operation_id = ?
             """,
@@ -429,6 +482,7 @@ def get_erasure_result(db_path: Path, operation_id: str) -> dict:
 
 
 def _row_to_result(r) -> dict:
+    keys = r.keys() if hasattr(r, "keys") else ()
     return {
         "operation_id": r["operation_id"],
         "plan_id": r["plan_id"],
@@ -436,6 +490,9 @@ def _row_to_result(r) -> dict:
         "target_id": r["target_id"],
         "relative_path": r["relative_path"],
         "method": r["method"],
+        "standards_profile": r["standards_profile"] if "standards_profile" in keys else "CONTROLLED_OVERWRITE",
+        "target_kind": r["target_kind"] if "target_kind" in keys else "FILE",
+        "unlinked": bool(r["unlinked"]) if "unlinked" in keys else False,
         "file_size": r["file_size"],
         "original_sha256": r["original_sha256"],
         "final_sha256": r["final_sha256"],

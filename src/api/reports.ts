@@ -3,6 +3,7 @@ import type {
   ReportFormat,
   ReportMetadata,
   ReportPreviewData,
+  ReportSignatureVerification,
 } from "../types/forensics";
 
 export async function getReportPreview(
@@ -47,5 +48,13 @@ export function getReportDownloadUrl(
 ): string {
   const base = `/api/reports/${encodeURIComponent(reportId)}/download`;
   return inline ? `${base}?inline=1` : base;
+}
+
+export async function verifyReportSignature(
+  reportId: string
+): Promise<ReportSignatureVerification> {
+  return apiFetch<ReportSignatureVerification>(
+    `/api/reports/${encodeURIComponent(reportId)}/verify`
+  );
 }
 

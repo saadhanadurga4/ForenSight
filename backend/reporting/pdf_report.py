@@ -321,13 +321,16 @@ def write_pdf_report(target_path: Path, report_id: str, report_data: dict) -> No
         ]
         for c in candidates:
             exp_txt = c["exported_path"] if c["exported_path"] else "Not exported"
+            conf_note = f"{c['validation_status']} ({c.get('confidence_score', 100.0)}%)"
+            if c.get("is_fragmented"):
+                conf_note += f" [{c.get('fragment_count', 1)} frags]"
             c_rows.append(
                 [
                     _p(c["candidate_id"], cell_style),
                     _p(c["file_type"], cell_style),
                     _p(f"{c['start_offset']}..{c['end_offset']}", cell_style),
                     _p(c["carved_size"], cell_style),
-                    _p(c["validation_status"], cell_style),
+                    _p(conf_note, cell_style),
                     _p(c["candidate_sha256"], cell_style),
                     _p(exp_txt, cell_style),
                 ]
@@ -373,6 +376,34 @@ def write_pdf_report(target_path: Path, report_id: str, report_data: dict) -> No
                 [1.1 * inch, 0.85 * inch, 1.55 * inch, 1.55 * inch, 1.05 * inch, usable_width - 6.10 * inch],
             )
         )
+
+    batch_jobs = report_data.get("batch_erasure_jobs", [])
+    if batch_jobs:
+        story.append(_p(f"5a. Folder & Batch Sanitization Jobs ({len(batch_jobs)})", h2_style))
+        b_rows = [[_p("Batch ID", hdr_cell_style), _p("Profile / Method", hdr_cell_style), _p("Targets (OK/Total)", hdr_cell_style), _p("Status", hdr_cell_style), _p("Completed", hdr_cell_style)]]
+        for b in batch_jobs:
+            b_rows.append([
+                _p(b["batch_id"], cell_style),
+                _p(f"{b['standards_profile']} / {b['method']}", cell_style),
+                _p(f"{b['completed_count']}/{b['target_count']}", cell_style),
+                _p(b["status"], cell_style),
+                _p(b["completed_at"], cell_style),
+            ])
+        story.append(_styled_table(b_rows, [1.05 * inch, 1.85 * inch, 1.05 * inch, 0.85 * inch, usable_width - 4.80 * inch]))
+
+    drive_ops = report_data.get("drive_erasure_operations", [])
+    if drive_ops:
+        story.append(_p(f"5b. Drive / Virtual Container Erasure Operations ({len(drive_ops)})", h2_style))
+        d_rows = [[_p("Op ID", hdr_cell_style), _p("Device / Mode", hdr_cell_style), _p("Profile / Method", hdr_cell_style), _p("Sectors Wiped", hdr_cell_style), _p("Verification", hdr_cell_style)]]
+        for d in drive_ops:
+            d_rows.append([
+                _p(d["operation_id"], cell_style),
+                _p(f"{d['device_id']} [{d['mode']}]", cell_style),
+                _p(f"{d['standards_profile']} / {d['method']}", cell_style),
+                _p(f"{d['sectors_wiped']}/{d['sectors_total']}", cell_style),
+                _p("VERIFIED" if d["verification_passed"] else "UNVERIFIED", cell_style),
+            ])
+        story.append(_styled_table(d_rows, [0.95 * inch, 1.55 * inch, 1.75 * inch, 0.95 * inch, usable_width - 5.20 * inch]))
 
     # 6. Failed Operations
     failed_ops = report_data["failed_operations"]

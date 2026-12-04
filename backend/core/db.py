@@ -90,10 +90,12 @@ def init_db(db_path: Path) -> None:
                 case_id TEXT NOT NULL,
                 target_id TEXT NOT NULL,
                 relative_path TEXT NOT NULL,
-                method TEXT NOT NULL CHECK (method IN ('ZERO_FILL', 'CSPRNG_FILL', 'THREE_PASS')),
+                method TEXT NOT NULL,
                 file_size INTEGER NOT NULL,
                 original_sha256 TEXT NOT NULL,
                 status TEXT NOT NULL CHECK (status IN ('PENDING', 'COMPLETED', 'FAILED')),
+                standards_profile TEXT NOT NULL DEFAULT 'CONTROLLED_OVERWRITE',
+                target_kind TEXT NOT NULL DEFAULT 'FILE',
                 created_at TEXT NOT NULL,
                 FOREIGN KEY (case_id) REFERENCES cases(case_id) ON DELETE RESTRICT,
                 FOREIGN KEY (target_id) REFERENCES registered_wipe_targets(target_id) ON DELETE RESTRICT
@@ -120,6 +122,10 @@ def init_db(db_path: Path) -> None:
                 error_message TEXT,
                 started_at TEXT NOT NULL,
                 completed_at TEXT NOT NULL,
+                standards_profile TEXT NOT NULL DEFAULT 'CONTROLLED_OVERWRITE',
+                target_kind TEXT NOT NULL DEFAULT 'FILE',
+                metadata_cleansed INTEGER NOT NULL DEFAULT 0,
+                unlinked INTEGER NOT NULL DEFAULT 0,
                 FOREIGN KEY (case_id) REFERENCES cases(case_id) ON DELETE RESTRICT,
                 FOREIGN KEY (plan_id) REFERENCES erasure_plans(plan_id) ON DELETE RESTRICT
             )
@@ -144,6 +150,10 @@ def init_db(db_path: Path) -> None:
                 error_message TEXT,
                 started_at TEXT NOT NULL,
                 completed_at TEXT NOT NULL,
+                standards_profile TEXT NOT NULL DEFAULT 'CONTROLLED_OVERWRITE',
+                target_kind TEXT NOT NULL DEFAULT 'FILE',
+                metadata_cleansed INTEGER NOT NULL DEFAULT 0,
+                unlinked INTEGER NOT NULL DEFAULT 0,
                 FOREIGN KEY (case_id) REFERENCES cases(case_id) ON DELETE RESTRICT,
                 FOREIGN KEY (fixture_id) REFERENCES fixtures(fixture_id) ON DELETE RESTRICT
             )
@@ -157,7 +167,7 @@ def init_db(db_path: Path) -> None:
                 scan_id TEXT NOT NULL,
                 case_id TEXT NOT NULL,
                 fixture_id TEXT NOT NULL,
-                file_type TEXT NOT NULL CHECK (file_type IN ('JPEG', 'PNG', 'PDF')),
+                file_type TEXT NOT NULL,
                 start_offset INTEGER NOT NULL,
                 end_offset INTEGER NOT NULL,
                 carved_size INTEGER NOT NULL,
@@ -165,6 +175,11 @@ def init_db(db_path: Path) -> None:
                 validation_status TEXT NOT NULL CHECK (validation_status IN ('VALIDATED', 'PARTIAL', 'INVALID')),
                 validation_detail TEXT NOT NULL,
                 metadata_json TEXT NOT NULL,
+                confidence_score REAL NOT NULL DEFAULT 100.0,
+                confidence_factors_json TEXT NOT NULL DEFAULT '{}',
+                is_fragmented INTEGER NOT NULL DEFAULT 0,
+                fragment_count INTEGER NOT NULL DEFAULT 1,
+                reconstruction_method TEXT NOT NULL DEFAULT 'CONTIGUOUS',
                 exported_path TEXT,
                 exported_sha256 TEXT,
                 export_verified INTEGER NOT NULL DEFAULT 0 CHECK (export_verified IN (0, 1)),
@@ -234,7 +249,181 @@ def init_db(db_path: Path) -> None:
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS audit_checkpoints (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                checkpoint_id TEXT NOT NULL UNIQUE,
+                total_entries INTEGER NOT NULL,
+                head_sequence INTEGER NOT NULL,
+                head_hash TEXT NOT NULL,
+                merkle_root TEXT NOT NULL,
+                key_id TEXT NOT NULL,
+                signature_b64 TEXT NOT NULL,
+                public_key_pem TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS background_jobs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id TEXT NOT NULL UNIQUE,
+                job_type TEXT NOT NULL,
+                case_id TEXT,
+                status TEXT NOT NULL CHECK (status IN ('QUEUED', 'RUNNING', 'COMPLETED', 'FAILED')),
+                progress_pct INTEGER NOT NULL DEFAULT 0,
+                message TEXT NOT NULL DEFAULT '',
+                result_json TEXT,
+                error_message TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS recovery_fragments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                candidate_id TEXT NOT NULL,
+                seq_index INTEGER NOT NULL,
+                start_offset INTEGER NOT NULL,
+                end_offset INTEGER NOT NULL,
+                length INTEGER NOT NULL,
+                fragment_sha256 TEXT NOT NULL,
+                confidence_note TEXT NOT NULL DEFAULT '',
+                FOREIGN KEY (candidate_id) REFERENCES recovery_candidates(candidate_id) ON DELETE CASCADE
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS batch_erasure_jobs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                batch_id TEXT NOT NULL UNIQUE,
+                case_id TEXT NOT NULL,
+                method TEXT NOT NULL,
+                standards_profile TEXT NOT NULL,
+                target_count INTEGER NOT NULL,
+                completed_count INTEGER NOT NULL DEFAULT 0,
+                failed_count INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL CHECK (status IN ('COMPLETED', 'PARTIAL', 'FAILED')),
+                summary_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                completed_at TEXT NOT NULL,
+                FOREIGN KEY (case_id) REFERENCES cases(case_id) ON DELETE RESTRICT
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS drive_erasure_operations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                operation_id TEXT NOT NULL UNIQUE,
+                case_id TEXT NOT NULL,
+                device_id TEXT NOT NULL,
+                device_model TEXT NOT NULL,
+                bus_type TEXT NOT NULL,
+                capacity_bytes INTEGER NOT NULL,
+                mode TEXT NOT NULL CHECK (mode IN ('SIMULATION', 'VIRTUAL_CONTAINER')),
+                method TEXT NOT NULL,
+                standards_profile TEXT NOT NULL,
+                sectors_total INTEGER NOT NULL,
+                sectors_wiped INTEGER NOT NULL,
+                verification_passed INTEGER NOT NULL CHECK (verification_passed IN (0, 1)),
+                verification_detail TEXT NOT NULL,
+                status TEXT NOT NULL CHECK (status IN ('COMPLETED', 'FAILED')),
+                disclosure TEXT NOT NULL,
+                started_at TEXT NOT NULL,
+                completed_at TEXT NOT NULL,
+                FOREIGN KEY (case_id) REFERENCES cases(case_id) ON DELETE RESTRICT
+            )
+            """
+        )
+        _migrate_existing_schema(conn)
         conn.commit()
+
+
+def _ensure_column(conn: sqlite3.Connection, table: str, col: str, ddl: str) -> None:
+    cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    if col not in cols:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+
+
+def _migrate_existing_schema(conn: sqlite3.Connection) -> None:
+    """Upgrades pre-existing databases without losing cases, audit logs, or records."""
+    _ensure_column(conn, "erasure_plans", "standards_profile", "TEXT NOT NULL DEFAULT 'CONTROLLED_OVERWRITE'")
+    _ensure_column(conn, "erasure_plans", "target_kind", "TEXT NOT NULL DEFAULT 'FILE'")
+    _ensure_column(conn, "erasure_results", "standards_profile", "TEXT NOT NULL DEFAULT 'CONTROLLED_OVERWRITE'")
+    _ensure_column(conn, "erasure_results", "target_kind", "TEXT NOT NULL DEFAULT 'FILE'")
+    _ensure_column(conn, "erasure_results", "metadata_cleansed", "INTEGER NOT NULL DEFAULT 0")
+    _ensure_column(conn, "erasure_results", "unlinked", "INTEGER NOT NULL DEFAULT 0")
+    _ensure_column(conn, "recovery_candidates", "confidence_score", "REAL NOT NULL DEFAULT 100.0")
+    _ensure_column(conn, "recovery_candidates", "confidence_factors_json", "TEXT NOT NULL DEFAULT '{}'")
+    _ensure_column(conn, "recovery_candidates", "is_fragmented", "INTEGER NOT NULL DEFAULT 0")
+    _ensure_column(conn, "recovery_candidates", "fragment_count", "INTEGER NOT NULL DEFAULT 1")
+    _ensure_column(conn, "recovery_candidates", "reconstruction_method", "TEXT NOT NULL DEFAULT 'CONTIGUOUS'")
+
+    # Relax legacy restrictive CHECK constraints on file_type / method if upgrading an old DB
+    rc_sql_row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='recovery_candidates'"
+    ).fetchone()
+    if rc_sql_row and "CHECK (file_type IN ('JPEG', 'PNG', 'PDF'))" in (rc_sql_row["sql"] or ""):
+        conn.execute("PRAGMA foreign_keys = OFF;")
+        conn.execute("ALTER TABLE recovery_candidates RENAME TO _recovery_candidates_old")
+        conn.execute(
+            """
+            CREATE TABLE recovery_candidates (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                candidate_id TEXT NOT NULL UNIQUE,
+                scan_id TEXT NOT NULL,
+                case_id TEXT NOT NULL,
+                fixture_id TEXT NOT NULL,
+                file_type TEXT NOT NULL,
+                start_offset INTEGER NOT NULL,
+                end_offset INTEGER NOT NULL,
+                carved_size INTEGER NOT NULL,
+                candidate_sha256 TEXT NOT NULL,
+                validation_status TEXT NOT NULL CHECK (validation_status IN ('VALIDATED', 'PARTIAL', 'INVALID')),
+                validation_detail TEXT NOT NULL,
+                metadata_json TEXT NOT NULL,
+                confidence_score REAL NOT NULL DEFAULT 100.0,
+                confidence_factors_json TEXT NOT NULL DEFAULT '{}',
+                is_fragmented INTEGER NOT NULL DEFAULT 0,
+                fragment_count INTEGER NOT NULL DEFAULT 1,
+                reconstruction_method TEXT NOT NULL DEFAULT 'CONTIGUOUS',
+                exported_path TEXT,
+                exported_sha256 TEXT,
+                export_verified INTEGER NOT NULL DEFAULT 0 CHECK (export_verified IN (0, 1)),
+                exported_at TEXT,
+                FOREIGN KEY (scan_id) REFERENCES recovery_scans(scan_id) ON DELETE RESTRICT,
+                FOREIGN KEY (case_id) REFERENCES cases(case_id) ON DELETE RESTRICT,
+                FOREIGN KEY (fixture_id) REFERENCES fixtures(fixture_id) ON DELETE RESTRICT
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO recovery_candidates (
+                id, candidate_id, scan_id, case_id, fixture_id, file_type,
+                start_offset, end_offset, carved_size, candidate_sha256,
+                validation_status, validation_detail, metadata_json,
+                confidence_score, confidence_factors_json, is_fragmented,
+                fragment_count, reconstruction_method, exported_path,
+                exported_sha256, export_verified, exported_at
+            )
+            SELECT id, candidate_id, scan_id, case_id, fixture_id, file_type,
+                   start_offset, end_offset, carved_size, candidate_sha256,
+                   validation_status, validation_detail, metadata_json,
+                   confidence_score, confidence_factors_json, is_fragmented,
+                   fragment_count, reconstruction_method, exported_path,
+                   exported_sha256, export_verified, exported_at
+            FROM _recovery_candidates_old
+            """
+        )
+        conn.execute("DROP TABLE _recovery_candidates_old")
+        conn.execute("PRAGMA foreign_keys = ON;")
 
 
 @contextmanager

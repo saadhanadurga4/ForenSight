@@ -15,6 +15,16 @@ _EXTENSION_MAP = {
     "JPEG": "jpg",
     "PNG": "png",
     "PDF": "pdf",
+    "GIF": "gif",
+    "BMP": "bmp",
+    "ZIP": "zip",
+    "DOCX": "docx",
+    "XLSX": "xlsx",
+    "SQLITE": "sqlite",
+    "MP4": "mp4",
+    "EML": "eml",
+    "PE": "exe",
+    "ELF": "elf",
 }
 
 
@@ -39,6 +49,8 @@ def export_recovery_candidate(
             SELECT c.candidate_id, c.scan_id, c.case_id, c.fixture_id, c.file_type,
                    c.start_offset, c.end_offset, c.carved_size, c.candidate_sha256,
                    c.validation_status, c.exported_path,
+                   COALESCE(c.is_fragmented, 0) AS is_fragmented,
+                   COALESCE(c.fragment_count, 1) AS fragment_count,
                    s.image_name, s.evidence_sha256_before
             FROM recovery_candidates c
             JOIN recovery_scans s ON s.scan_id = c.scan_id
@@ -49,6 +61,16 @@ def export_recovery_candidate(
 
         if cand is None:
             raise NotFound(f"Recovery candidate '{clean_cid}' does not exist")
+
+        frag_rows = conn.execute(
+            """
+            SELECT seq_index, start_offset, end_offset, length
+            FROM recovery_fragments
+            WHERE candidate_id = ?
+            ORDER BY seq_index ASC
+            """,
+            (clean_cid,),
+        ).fetchall()
 
         case_row = conn.execute(
             "SELECT status FROM cases WHERE case_id = ?",
@@ -86,7 +108,7 @@ def export_recovery_candidate(
     )
     dest_dir.mkdir(parents=True, exist_ok=True)
 
-    ext = _EXTENSION_MAP[cand["file_type"]]
+    ext = _EXTENSION_MAP.get(cand["file_type"], "bin")
     export_filename = f"{clean_cid}_{cand['file_type'].lower()}_off_{cand['start_offset']}.{ext}"
     export_path = dest_dir / export_filename
 
@@ -96,19 +118,31 @@ def export_recovery_candidate(
 
     tmp_path = dest_dir / f".tmp_{uuid.uuid4().hex}_{export_filename}"
     try:
-        # Read strictly in read-only mode from source evidence image
+        # Read strictly in read-only mode from source evidence image (supports scatter-gather fragments)
         start = int(cand["start_offset"])
         carved_size = int(cand["carved_size"])
-        remaining = carved_size
 
         with open(canon_evidence, "rb") as src, open(tmp_path, "xb") as dst:
-            src.seek(start)
-            while remaining > 0:
-                chunk = src.read(min(EXPORT_CHUNK_SIZE, remaining))
-                if not chunk:
-                    raise IOError("Unexpected EOF reading candidate slice from evidence image")
-                dst.write(chunk)
-                remaining -= len(chunk)
+            if frag_rows:
+                for fr in frag_rows:
+                    f_start = int(fr["start_offset"])
+                    f_rem = int(fr["length"])
+                    src.seek(f_start)
+                    while f_rem > 0:
+                        chunk = src.read(min(EXPORT_CHUNK_SIZE, f_rem))
+                        if not chunk:
+                            raise IOError("Unexpected EOF reading fragment slice from evidence image")
+                        dst.write(chunk)
+                        f_rem -= len(chunk)
+            else:
+                remaining = carved_size
+                src.seek(start)
+                while remaining > 0:
+                    chunk = src.read(min(EXPORT_CHUNK_SIZE, remaining))
+                    if not chunk:
+                        raise IOError("Unexpected EOF reading candidate slice from evidence image")
+                    dst.write(chunk)
+                    remaining -= len(chunk)
             dst.flush()
             os.fsync(dst.fileno())
 
@@ -184,6 +218,8 @@ def export_recovery_candidate(
         "evidence_sha256_before": cand["evidence_sha256_before"],
         "evidence_sha256_after": evidence_sha_after,
         "evidence_unchanged": True,
+        "is_fragmented": bool(cand["is_fragmented"]),
+        "fragment_count": int(cand["fragment_count"]),
         "exported_at": exported_at,
         "audit_log_id": audit_entry["log_id"],
     }

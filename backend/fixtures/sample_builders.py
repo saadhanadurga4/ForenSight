@@ -1,4 +1,9 @@
+import io
+import sqlite3
 import struct
+import tempfile
+from pathlib import Path
+import zipfile
 import zlib
 
 # Standard JPEG Annex K Luminance Quantization Table (zig-zag order)
@@ -225,4 +230,274 @@ def build_valid_pdf(title_text: str, fixture_id: str) -> bytes:
             f"startxref\n{xref_offset}\n%%EOF\n"
         ).encode("ascii")
     )
+    return bytes(buf)
+
+
+def build_fragmentable_png(
+    seed: int = 11, width: int = 128, height: int = 128, idat_chunk_size: int = 1024
+) -> bytes:
+    """Builds a multi-IDAT RGB PNG suitable for multi-cluster fragmentation tests."""
+    signature = b"\x89PNG\r\n\x1a\n"
+    ihdr_data = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    raw_rows = bytearray()
+    for y in range(height):
+        raw_rows.append(0)
+        for x in range(width):
+            raw_rows.append((x * 11 + y * 3 + seed * 29) % 256)
+            raw_rows.append((y * 13 + x * 5 + seed * 17) % 256)
+            raw_rows.append(((x ^ y) * 7 + seed * 41) % 256)
+
+    compressed = zlib.compress(bytes(raw_rows), level=6)
+    idat_chunks = bytearray()
+    for off in range(0, len(compressed), idat_chunk_size):
+        idat_chunks.extend(_png_chunk(b"IDAT", compressed[off : off + idat_chunk_size]))
+
+    return signature + _png_chunk(b"IHDR", ihdr_data) + bytes(idat_chunks) + _png_chunk(b"IEND", b"")
+
+
+def build_fragmentable_jpeg(
+    seed: int = 7, blocks_per_side: int = 40, restart_interval: int = 16
+) -> bytes:
+    """Builds a JFIF JPEG with DRI/RSTn restart markers spanning multiple 512B/1KB blocks."""
+    width = blocks_per_side * 8
+    height = blocks_per_side * 8
+
+    out = bytearray(b"\xFF\xD8")
+    out.extend(b"\xFF\xE0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00")
+    out.extend(b"\xFF\xDB\x00\x43\x00")
+    out.extend(_STD_LUMINANCE_QTABLE)
+    out.extend(b"\xFF\xC0")
+    out.extend(struct.pack(">HBHHBBBB", 11, 8, height, width, 1, 1, 0x11, 0))
+    # DRI marker (restart interval)
+    out.extend(b"\xFF\xDD\x00\x04")
+    out.extend(struct.pack(">H", restart_interval))
+    # DHT DC + AC
+    out.extend(b"\xFF\xC4")
+    out.extend(struct.pack(">HB", 3 + 16 + len(_DC_VALS), 0x00))
+    out.extend(_DC_COUNTS)
+    out.extend(_DC_VALS)
+    out.extend(b"\xFF\xC4")
+    out.extend(struct.pack(">HB", 3 + 16 + len(_AC_VALS), 0x10))
+    out.extend(_AC_COUNTS)
+    out.extend(_AC_VALS)
+    # SOS
+    out.extend(b"\xFF\xDA\x00\x08\x01\x01\x00\x00\x3F\x00")
+
+    writer = _JpegBitWriter()
+    eob_code, eob_len = _AC_CODES[0x00]
+    ac_nonzero_code, ac_nonzero_len = _AC_CODES[0x11]
+    total_blocks = blocks_per_side * blocks_per_side
+    rst_idx = 0
+
+    for blk_idx in range(total_blocks):
+        if blk_idx > 0 and (blk_idx % restart_interval) == 0:
+            out.extend(writer.flush())
+            out.extend(bytes([0xFF, 0xD0 + (rst_idx % 8)]))
+            rst_idx += 1
+            writer = _JpegBitWriter()
+        diff = ((blk_idx * 3 + seed) % 7) - 3
+        if diff == 0:
+            dc_code, dc_len = _DC_CODES[0]
+            writer.write_bits(dc_code, dc_len)
+        else:
+            mag = abs(diff)
+            cat = mag.bit_length()
+            dc_code, dc_len = _DC_CODES[cat]
+            writer.write_bits(dc_code, dc_len)
+            bits = diff if diff > 0 else ((1 << cat) - 1 + diff)
+            writer.write_bits(bits, cat)
+        writer.write_bits(ac_nonzero_code, ac_nonzero_len)
+        writer.write_bits(1, 1)
+        writer.write_bits(eob_code, eob_len)
+
+    out.extend(writer.flush())
+    out.extend(b"\xFF\xD9")
+    return bytes(out)
+
+
+def build_fragmentable_pdf(
+    title_text: str, fixture_id: str, line_count: int = 36
+) -> bytes:
+    """Builds a multi-object PDF 1.4 with /Info metadata spanning multiple sectors."""
+    safe_title = title_text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+    safe_fix = fixture_id.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+
+    lines = [
+        f"BT /F1 12 Tf 50 740 Td ({safe_title} - {safe_fix}) Tj",
+    ]
+    for idx in range(1, line_count + 1):
+        lines.append(
+            f"0 -16 Td (Forensic Exhibit Record #{idx:02d} - Controlled Sector Block Payload {idx * 173}) Tj"
+        )
+    lines.append("ET\n")
+    stream_body = "\n".join(lines).encode("ascii")
+
+    objects = [
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+        (
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+            b"/Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n"
+        ),
+        (
+            f"4 0 obj\n<< /Length {len(stream_body)} >>\nstream\n".encode("ascii")
+            + stream_body
+            + b"endstream\nendobj\n"
+        ),
+        b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+        (
+            f"6 0 obj\n<< /Title ({safe_title}) /Author (Examiner Alex Rivera) "
+            f"/Creator (STRIVE Forensics Fixture Generator) >>\nendobj\n"
+        ).encode("ascii"),
+    ]
+
+    buf = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    offsets: list[int] = []
+    for obj in objects:
+        offsets.append(len(buf))
+        buf.extend(obj)
+
+    xref_offset = len(buf)
+    buf.extend(f"xref\n0 {len(objects) + 1}\n".encode("ascii"))
+    buf.extend(b"0000000000 65535 f \n")
+    for off in offsets:
+        buf.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+
+    buf.extend(
+        (
+            f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R /Info 6 0 R >>\n"
+            f"startxref\n{xref_offset}\n%%EOF\n"
+        ).encode("ascii")
+    )
+    return bytes(buf)
+
+
+def build_valid_gif(seed: int = 1, width: int = 16, height: int = 16) -> bytes:
+    """Builds a minimal valid GIF89a image via Pillow in memory."""
+    from PIL import Image
+
+    img = Image.new("RGB", (width, height))
+    px = img.load()
+    for y in range(height):
+        for x in range(width):
+            px[x, y] = ((x * 15 + seed * 23) % 256, (y * 15 + seed * 11) % 256, 180)
+    out = io.BytesIO()
+    img.convert("P").save(out, format="GIF")
+    return out.getvalue()
+
+
+def build_valid_bmp(seed: int = 1, width: int = 16, height: int = 16) -> bytes:
+    """Builds a minimal valid uncompressed 24-bit BMP image."""
+    from PIL import Image
+
+    img = Image.new("RGB", (width, height))
+    px = img.load()
+    for y in range(height):
+        for x in range(width):
+            px[x, y] = ((x * 13 + seed * 19) % 256, (y * 13 + seed * 7) % 256, 120)
+    out = io.BytesIO()
+    img.save(out, format="BMP")
+    return out.getvalue()
+
+
+def build_valid_zip(fixture_id: str) -> bytes:
+    """Builds a valid ZIP archive containing synthetic text & metadata entries."""
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("manifest.txt", f"STRIVE Synthetic ZIP Archive {fixture_id}\n")
+        zf.writestr("notes/case_summary.txt", f"Synthetic payload data for {fixture_id}.\n")
+    return out.getvalue()
+
+
+def build_valid_docx(title_text: str, fixture_id: str) -> bytes:
+    """Builds a valid minimal OOXML .docx container with docProps/core.xml metadata."""
+    out = io.BytesIO()
+    content_types = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+        '<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>'
+        "</Types>"
+    )
+    rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>'
+        '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>'
+        "</Relationships>"
+    )
+    document_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        f"<w:body><w:p><w:r><w:t>{title_text} ({fixture_id})</w:t></w:r></w:p></w:body>"
+        "</w:document>"
+    )
+    core_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" '
+        'xmlns:dc="http://purl.org/dc/elements/1.1/">'
+        f"<dc:title>{title_text}</dc:title>"
+        "<dc:creator>Examiner Alex Rivera</dc:creator>"
+        "</cp:coreProperties>"
+    )
+    with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", content_types)
+        zf.writestr("_rels/.rels", rels)
+        zf.writestr("word/document.xml", document_xml)
+        zf.writestr("docProps/core.xml", core_xml)
+    return out.getvalue()
+
+
+def build_valid_sqlite(fixture_id: str) -> bytes:
+    """Builds a valid SQLite 3 database binary buffer."""
+    with tempfile.TemporaryDirectory() as tmp:
+        dbp = Path(tmp) / "sample.db"
+        conn = sqlite3.connect(str(dbp))
+        try:
+            conn.execute("CREATE TABLE evidence_notes (id INTEGER PRIMARY KEY, label TEXT, value TEXT)")
+            for i in range(1, 6):
+                conn.execute("INSERT INTO evidence_notes (label, value) VALUES (?, ?)", (fixture_id, f"Record {i}"))
+            conn.commit()
+        finally:
+            conn.close()
+        return dbp.read_bytes()
+
+
+def build_valid_mp4(fixture_id: str) -> bytes:
+    """Builds a minimal valid ISO Base Media (MP4) box container (ftyp + free + moov + mdat)."""
+    def box(btype: bytes, body: bytes) -> bytes:
+        return struct.pack(">I4s", 8 + len(body), btype) + body
+
+    ftyp = box(b"ftyp", b"isom" + struct.pack(">I", 0x200) + b"isomiso2mp41")
+    mvhd_body = struct.pack(">I", 0) + (b"\x00" * 92) + struct.pack(">I", 2)
+    mvhd = box(b"mvhd", mvhd_body)
+    moov = box(b"moov", mvhd)
+    mdat = box(b"mdat", f"STRIVE-SYNTHETIC-MEDIA-{fixture_id}".encode("ascii").ljust(256, b"\x00"))
+    return ftyp + moov + mdat
+
+
+def build_valid_eml(fixture_id: str) -> bytes:
+    """Builds a synthetic RFC-5322 MIME email artifact."""
+    return (
+        f"From: examiner@strive-forensics.local\r\n"
+        f"To: forensics-lab@strive-forensics.local\r\n"
+        f"Subject: Synthetic Evidence Item {fixture_id}\r\n"
+        f"Date: Thu, 03 Dec 2026 12:00:00 +0000\r\n"
+        f"Message-ID: <{fixture_id}@strive-forensics.local>\r\n"
+        f"MIME-Version: 1.0\r\n"
+        f"Content-Type: text/plain; charset=utf-8\r\n\r\n"
+        f"Controlled synthetic email artifact for {fixture_id}.\r\n"
+    ).encode("utf-8")
+
+
+def build_valid_pe() -> bytes:
+    """Builds a minimal valid DOS MZ + PE\\x00\\x00 COFF header stub (non-executable data)."""
+    buf = bytearray(512)
+    buf[0:2] = b"MZ"
+    e_lfanew = 0x80
+    struct.pack_into("<I", buf, 0x3C, e_lfanew)
+    buf[e_lfanew : e_lfanew + 4] = b"PE\x00\x00"
+    struct.pack_into("<HHIIIHH", buf, e_lfanew + 4, 0x8664, 1, 0, 0, 0, 0xF0, 0x2022)
     return bytes(buf)

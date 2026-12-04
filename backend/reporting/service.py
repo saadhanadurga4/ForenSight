@@ -5,6 +5,7 @@ from backend.core.crypto import sha256_file_readonly
 from backend.core.db import get_connection, validate_case_id
 from backend.core.errors import ConflictError, InvalidInput, NotFound
 from backend.core.safety import SandboxGuard
+from backend.core.signing import compute_merkle_root, sign_report_artifact, verify_report_signature
 from backend.reporting.collector import collect_case_report_data
 from backend.reporting.json_report import write_json_report
 from backend.reporting.pdf_report import write_pdf_report
@@ -17,6 +18,7 @@ def generate_case_report(
     db_path: Path,
     case_id: object,
     report_format: object,
+    keys_dir: Path | None = None,
 ) -> dict:
     """Generates a JSON or PDF forensic report from SQLite records without altering audit logs."""
     clean_case_id = validate_case_id(case_id)
@@ -47,6 +49,24 @@ def generate_case_report(
         integrity_status = report_data["audit"]["integrity_status"]
         generated_at = report_data["generated_at"]
 
+        resolved_keys = keys_dir if keys_dir is not None else (db_path.parent / "keys")
+        merkle_root = compute_merkle_root(
+            [e["entry_hash"] for e in report_data["audit"]["entries"]]
+        )
+        sig_meta_input = {
+            "report_id": report_id,
+            "case_id": clean_case_id,
+            "format": clean_format,
+            "filename": filename,
+            "file_size": file_size,
+            "file_sha256": file_sha256,
+            "audit_integrity_status": integrity_status,
+            "generated_at": generated_at,
+        }
+        sig_path, sig_envelope = sign_report_artifact(
+            sig_meta_input, target_path, merkle_root, resolved_keys
+        )
+
         with get_connection(db_path) as conn:
             conn.execute(
                 """
@@ -75,6 +95,12 @@ def generate_case_report(
                 target_path.unlink()
             except OSError:
                 pass
+        sig_candidate = target_path.with_name(f"{target_path.name}.sig.json")
+        if sig_candidate.exists():
+            try:
+                sig_candidate.unlink()
+            except OSError:
+                pass
         raise
 
     return {
@@ -87,6 +113,10 @@ def generate_case_report(
         "file_sha256": file_sha256,
         "audit_integrity_status": integrity_status,
         "generated_at": generated_at,
+        "signature_file": sig_path.name,
+        "signature_key_id": sig_envelope["key_id"],
+        "signature_algorithm": sig_envelope["algorithm"],
+        "audit_merkle_root": merkle_root,
     }
 
 
@@ -141,6 +171,12 @@ def resolve_report_download(sandbox: SandboxGuard, db_path: Path, report_id: str
     if not canon_file.is_relative_to(sandbox.exports_dir):
         raise InvalidInput("Report path is outside sandbox exports directory")
     return meta, canon_file
+
+
+def verify_stored_report(sandbox: SandboxGuard, db_path: Path, report_id: str) -> dict:
+    meta, canon_file = resolve_report_download(sandbox, db_path, report_id)
+    sig_file = canon_file.with_name(f"{canon_file.name}.sig.json")
+    return verify_report_signature(canon_file, sig_file)
 
 
 def _row_to_report(r) -> dict:

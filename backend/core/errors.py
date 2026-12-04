@@ -67,3 +67,12 @@ class ForbiddenError(AppError):
             status_code=403,
         )
 
+
+class RateLimitError(AppError):
+    def __init__(self, message: str = "Too many attempts; please wait and try again") -> None:
+        super().__init__(
+            message=message,
+            code="RATE_LIMITED",
+            status_code=429,
+        )
+

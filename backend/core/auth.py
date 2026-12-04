@@ -3,6 +3,8 @@ from pathlib import Path
 import re
 import secrets
 import sqlite3
+import threading
+import time
 import uuid
 
 from werkzeug.security import check_password_hash, generate_password_hash
@@ -12,6 +14,7 @@ from backend.core.errors import (
     ConflictError,
     ForbiddenError,
     InvalidInput,
+    RateLimitError,
     UnauthorizedError,
 )
 
@@ -19,6 +22,43 @@ USERNAME_PATTERN = re.compile(r"^[a-z0-9._-]{3,32}$")
 SESSION_COOKIE_NAME = "strive_session"
 DEFAULT_SESSION_TTL_SECONDS = 8 * 60 * 60  # 8 hours
 EXAMINER_ROLE = "EXAMINER"
+LOGIN_RATE_LIMIT_MAX_ATTEMPTS = 5
+LOGIN_RATE_LIMIT_WINDOW_SECONDS = 60
+
+_RATE_LOCK = threading.Lock()
+_FAILED_ATTEMPTS: dict[tuple[str, str], list[float]] = {}
+
+
+def reset_rate_limits() -> None:
+    with _RATE_LOCK:
+        _FAILED_ATTEMPTS.clear()
+
+
+def _check_rate_limit(db_path: Path, username: str) -> None:
+    key = (str(db_path.resolve()), username)
+    now = time.monotonic()
+    with _RATE_LOCK:
+        recent = [ts for ts in _FAILED_ATTEMPTS.get(key, []) if now - ts < LOGIN_RATE_LIMIT_WINDOW_SECONDS]
+        _FAILED_ATTEMPTS[key] = recent
+        if len(recent) >= LOGIN_RATE_LIMIT_MAX_ATTEMPTS:
+            raise RateLimitError(
+                f"Too many failed login attempts for '{username}'. Retry in {LOGIN_RATE_LIMIT_WINDOW_SECONDS} seconds."
+            )
+
+
+def _record_failed_attempt(db_path: Path, username: str) -> None:
+    key = (str(db_path.resolve()), username)
+    now = time.monotonic()
+    with _RATE_LOCK:
+        recent = [ts for ts in _FAILED_ATTEMPTS.get(key, []) if now - ts < LOGIN_RATE_LIMIT_WINDOW_SECONDS]
+        recent.append(now)
+        _FAILED_ATTEMPTS[key] = recent
+
+
+def _clear_failed_attempts(db_path: Path, username: str) -> None:
+    key = (str(db_path.resolve()), username)
+    with _RATE_LOCK:
+        _FAILED_ATTEMPTS.pop(key, None)
 
 
 def _utc_now() -> datetime:
@@ -143,6 +183,7 @@ def login_examiner(
     clean_user = _validate_username(username)
     if not isinstance(password, str) or not password:
         raise InvalidInput("password is required")
+    _check_rate_limit(db_path, clean_user)
 
     now_dt = _utc_now()
     now_iso = now_dt.isoformat()
@@ -159,6 +200,7 @@ def login_examiner(
         ).fetchone()
 
         if row is None or not check_password_hash(row["password_hash"], password):
+            _record_failed_attempt(db_path, clean_user)
             _record_auth_event(
                 conn,
                 clean_user,
@@ -169,6 +211,7 @@ def login_examiner(
             raise UnauthorizedError("Invalid username or password")
 
         if int(row["is_active"]) != 1:
+            _record_failed_attempt(db_path, clean_user)
             _record_auth_event(
                 conn,
                 clean_user,
@@ -180,6 +223,8 @@ def login_examiner(
 
         if row["role"] != EXAMINER_ROLE:
             raise ForbiddenError("Insufficient role permissions")
+
+        _clear_failed_attempts(db_path, clean_user)
 
         raw_token = secrets.token_urlsafe(32)
         token_hash = sha256_bytes(raw_token.encode("utf-8"))

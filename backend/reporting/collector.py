@@ -5,6 +5,8 @@ from pathlib import Path
 from backend.core.audit import list_audit_logs_for_case, verify_audit_chain
 from backend.core.db import get_case, get_connection
 from backend.core.safety import SandboxGuard
+from backend.devices.drive_eraser import list_drive_erasure_operations
+from backend.erasure.folder_and_batch import list_batch_erasure_jobs
 from backend.erasure.planner import list_registered_targets
 from backend.erasure.wiper import list_erasure_results
 from backend.fixtures.synthetic_image import list_fixtures
@@ -25,9 +27,10 @@ MANDATORY_DISCLOSURES = {
         "wear-leveling, FTL remapping, or TRIM, and is NOT NIST SP 800-88 certified."
     ),
     "signature_carving_vs_filesystem_recovery": (
-        "File recovery performs read-only signature-based carving (JPEG, PNG, PDF) and structural "
-        "validation over synthetic images. It does NOT perform full NTFS/FAT32/exFAT filesystem "
-        "metadata recovery or guarantee recovery of all deleted or fragmented files."
+        "File recovery performs read-only multi-format signature carving (JPEG, PNG, PDF, GIF, BMP, "
+        "ZIP/DOCX/XLSX, SQLite, MP4, EML, PE, ELF), blind fragmented reconstruction (PNG/JPEG/PDF), "
+        "explainable confidence scoring, and read-only MBR/GPT/FAT32/NTFS/ext4 structure inspection. "
+        "Severely overwritten or encrypted multi-extent clusters may not be recoverable."
     ),
     "tamper_evident_vs_immutable_logging": (
         "Audit records use deterministic SHA-256 hash chaining to detect unauthorized edits, "
@@ -77,12 +80,25 @@ def collect_case_report_data(
             SELECT candidate_id, scan_id, case_id, fixture_id, file_type,
                    start_offset, end_offset, carved_size, candidate_sha256,
                    validation_status, validation_detail, metadata_json,
+                   COALESCE(confidence_score, 100.0) AS confidence_score,
+                   COALESCE(is_fragmented, 0) AS is_fragmented,
+                   COALESCE(fragment_count, 1) AS fragment_count,
+                   COALESCE(reconstruction_method, 'CONTIGUOUS') AS reconstruction_method,
                    exported_path, exported_sha256, export_verified, exported_at
             FROM recovery_candidates
             WHERE case_id = ?
             ORDER BY scan_id ASC, start_offset ASC, id ASC
             """,
             (clean_case_id,),
+        ).fetchall()
+
+        ckpt_rows = conn.execute(
+            """
+            SELECT checkpoint_id, total_entries, head_sequence, head_hash, merkle_root, key_id, created_at
+            FROM audit_checkpoints
+            ORDER BY id DESC
+            LIMIT 5
+            """
         ).fetchall()
 
     candidates = [
@@ -98,6 +114,10 @@ def collect_case_report_data(
             "validation_status": r["validation_status"],
             "validation_detail": r["validation_detail"],
             "metadata": json.loads(r["metadata_json"]),
+            "confidence_score": r["confidence_score"],
+            "is_fragmented": bool(r["is_fragmented"]),
+            "fragment_count": r["fragment_count"],
+            "reconstruction_method": r["reconstruction_method"],
             "exported_path": r["exported_path"],
             "exported_sha256": r["exported_sha256"],
             "export_verified": bool(r["export_verified"]),
@@ -108,6 +128,20 @@ def collect_case_report_data(
 
     wipe_targets = list_registered_targets(db_path, case_id=clean_case_id)
     erasure_ops = list_erasure_results(db_path, case_id=clean_case_id)
+    batch_jobs = list_batch_erasure_jobs(db_path, case_id=clean_case_id)
+    drive_ops = list_drive_erasure_operations(db_path, case_id=clean_case_id)
+    audit_checkpoints = [
+        {
+            "checkpoint_id": r["checkpoint_id"],
+            "total_entries": r["total_entries"],
+            "head_sequence": r["head_sequence"],
+            "head_hash": r["head_hash"],
+            "merkle_root": r["merkle_root"],
+            "key_id": r["key_id"],
+            "created_at": r["created_at"],
+        }
+        for r in ckpt_rows
+    ]
 
     audit_entries = list_audit_logs_for_case(db_path, clean_case_id)
     audit_verification = verify_audit_chain(db_path, case_id=clean_case_id)
@@ -148,8 +182,11 @@ def collect_case_report_data(
             "exported_candidate_count": sum(1 for c in candidates if c["exported_path"]),
             "wipe_target_count": len(wipe_targets),
             "erasure_operation_count": len(erasure_ops),
+            "batch_erasure_count": len(batch_jobs),
+            "drive_erasure_count": len(drive_ops),
             "failed_operation_count": len(failed_operations),
             "audit_entry_count": len(audit_entries),
+            "audit_checkpoint_count": len(audit_checkpoints),
             "audit_integrity_status": integrity_status,
         },
         "evidence_fixtures": enriched_fixtures,
@@ -157,10 +194,13 @@ def collect_case_report_data(
         "recovered_candidates": candidates,
         "wipe_targets": wipe_targets,
         "erasure_operations": erasure_ops,
+        "batch_erasure_jobs": batch_jobs,
+        "drive_erasure_operations": drive_ops,
         "failed_operations": failed_operations,
         "audit": {
             "integrity_status": integrity_status,
             "verification": audit_verification,
+            "checkpoints": audit_checkpoints,
             "entries": audit_entries,
         },
         "disclosures": MANDATORY_DISCLOSURES,

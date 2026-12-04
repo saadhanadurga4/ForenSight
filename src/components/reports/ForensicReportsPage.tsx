@@ -6,18 +6,21 @@ import {
   FileText,
   Loader2,
   RefreshCw,
+  ShieldCheck,
 } from "lucide-react";
 import {
   generateReport,
   getReportDownloadUrl,
   getReportPreview,
   listReports,
+  verifyReportSignature,
 } from "../../api/reports";
 import type {
   ForensicCase,
   ReportFormat,
   ReportMetadata,
   ReportPreviewData,
+  ReportSignatureVerification,
 } from "../../types/forensics";
 import {
   DataTable,
@@ -45,6 +48,9 @@ export function ForensicReportsPage({
 
   const [generatingFormat, setGeneratingFormat] =
     useState<ReportFormat | null>(null);
+  const [sigVerifyResult, setSigVerifyResult] =
+    useState<ReportSignatureVerification | null>(null);
+  const [verifyingSigId, setVerifyingSigId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
@@ -74,6 +80,19 @@ export function ForensicReportsPage({
     setSuccessMsg(null);
     refreshCaseReports(selectedCaseId);
   }, [selectedCaseId, refreshCaseReports]);
+
+  async function handleVerifySignature(reportId: string) {
+    setVerifyingSigId(reportId);
+    setErrorMsg(null);
+    try {
+      const res = await verifyReportSignature(reportId);
+      setSigVerifyResult(res);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setVerifyingSigId(null);
+    }
+  }
 
   async function handleGenerate(format: ReportFormat) {
     if (!selectedCaseId) return;
@@ -163,6 +182,18 @@ export function ForensicReportsPage({
             <Download className="w-3 h-3" />
             <span>Save</span>
           </a>
+          <button
+            type="button"
+            disabled={verifyingSigId === r.report_id}
+            onClick={() => handleVerifySignature(r.report_id)}
+            className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[#CBD5E1] bg-white hover:bg-[#F1F5F9] text-[11px] font-medium text-[#0F172A]"
+            title="Verify Ed25519 digital signature sidecar (.sig.json)"
+          >
+            <ShieldCheck className="w-3 h-3 text-[#1D4ED8]" />
+            <span>
+              {verifyingSigId === r.report_id ? "..." : "Verify Sig"}
+            </span>
+          </button>
         </div>
       ),
     },
@@ -331,6 +362,31 @@ export function ForensicReportsPage({
             emptyMessage="No JSON or PDF reports generated for this case yet."
             maxHeightClass="max-h-[460px]"
           />
+
+          {sigVerifyResult && (
+            <InlineAlert
+              tone={sigVerifyResult.valid ? "success" : "error"}
+              title={
+                sigVerifyResult.valid
+                  ? `Ed25519 Signature & Digest VALID (${sigVerifyResult.report_id})`
+                  : `Signature Verification FAILED (${sigVerifyResult.report_id})`
+              }
+            >
+              <div className="font-mono text-[11px] mt-1 space-y-0.5">
+                <div>
+                  Algorithm: {sigVerifyResult.algorithm} · Key ID: {sigVerifyResult.key_id}
+                </div>
+                <div>
+                  File Digest Match: {sigVerifyResult.hash_matches ? "YES" : "NO"} · Signature Valid:{" "}
+                  {sigVerifyResult.signature_valid ? "YES" : "NO"}
+                </div>
+                <div>SHA-256: {sigVerifyResult.actual_sha256}</div>
+                {sigVerifyResult.error && (
+                  <div className="text-[#991B1B]">{sigVerifyResult.error}</div>
+                )}
+              </div>
+            </InlineAlert>
+          )}
         </section>
       </div>
     </div>

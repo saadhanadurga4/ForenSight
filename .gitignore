@@ -7,13 +7,15 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 
-# SQLite runtime databases & logs
+# SQLite runtime databases, keys & logs
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
 *.db
+*.pem
 data/*.db*
 data/*.sqlite*
+data/keys/
 logs/
 deliverable/
 

@@ -10,6 +10,7 @@ from backend.reporting.service import (
     get_report,
     list_reports,
     resolve_report_download,
+    verify_stored_report,
 )
 
 reports_bp = Blueprint("reports", __name__, url_prefix="/api/reports")
@@ -40,6 +41,7 @@ def generate_report_endpoint():
         db_path=_get_db_path(),
         case_id=payload.get("case_id"),
         report_format=payload.get("format"),
+        keys_dir=current_app.config.get("KEYS_DIR"),
     )
     return jsonify(report), 201
 
@@ -68,4 +70,10 @@ def download_report_endpoint(report_id: str):
         as_attachment=as_attachment,
         download_name=meta["filename"],
     )
+
+
+@reports_bp.get("/<report_id>/verify")
+def verify_report_endpoint(report_id: str):
+    res = verify_stored_report(_get_sandbox(), _get_db_path(), report_id)
+    return jsonify(res), 200
 

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { Loader2, LogOut, UserCheck } from "lucide-react";
+import { KeyRound, Loader2, LogOut, UserCheck } from "lucide-react";
 import { verifyAuditChain } from "./api/audit";
 import { getAuthStatus, logoutExaminer } from "./api/auth";
 import { getCase, listCases } from "./api/cases";
@@ -7,6 +7,7 @@ import { UNAUTHORIZED_EVENT } from "./api/client";
 import { getSandboxStatus } from "./api/safety";
 import { AuditLogPage } from "./components/audit/AuditLogPage";
 import { AuthScreen } from "./components/auth/AuthScreen";
+import { SecuritySettingsModal } from "./components/auth/SecuritySettingsModal";
 import { CaseManagementPage } from "./components/cases/CaseManagementPage";
 import { SecureErasurePage } from "./components/erasure/SecureErasurePage";
 import { EvidenceGeneratorPage } from "./components/fixtures/EvidenceGeneratorPage";
@@ -67,6 +68,7 @@ export default function App() {
   const [auditSummary, setAuditSummary] =
     useState<AuditVerificationResult | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [securityModalOpen, setSecurityModalOpen] = useState(false);
 
   const setActiveCase = useCallback((c: ForensicCase | null) => {
     setActiveCaseState(c);
@@ -224,19 +226,19 @@ export default function App() {
         "Create, inspect, update, and close SQLite-persisted investigation cases",
     },
     fixtures: {
-      title: "Synthetic Evidence Generator",
+      title: "Synthetic Evidence & Filesystem Generator",
       subtitle:
-        "Build isolated .img evidence containers with JPEG, PNG, and PDF payloads",
+        "Build contiguous, fragmented, and FAT32 .img evidence containers across 11+ formats and inspect partitions",
     },
     recovery: {
       title: "File Recovery Workspace",
       subtitle:
-        "Read-only signature carving, structural validation, and verified export",
+        "Read-only multi-format carving, blind fragment reconstruction, confidence scoring, and scatter-gather export",
     },
     erasure: {
-      title: "Secure Erasure Workspace",
+      title: "Secure Erasure & Drive Sanitization Workspace",
       subtitle:
-        "Dry-run planning, controlled logical overwriting, and read-back verification",
+        "NIST 800-88 / DoD 5220.22-M single-file, folder, batch, metadata cleansing, and safe virtual/drive wiping",
     },
     audit: {
       title: "Audit Trail",
@@ -256,6 +258,15 @@ export default function App() {
         <UserCheck className="w-3.5 h-3.5 text-[#1D4ED8]" />
         <span className="font-medium">{currentUser.display_name}</span>
       </span>
+      <button
+        type="button"
+        onClick={() => setSecurityModalOpen(true)}
+        className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[#CBD5E1] bg-white hover:bg-[#F1F5F9] text-[11px] font-medium text-[#334155] transition"
+        title="Security Settings & Auth Events"
+      >
+        <KeyRound className="w-3 h-3 text-[#1D4ED8]" />
+        <span className="hidden sm:inline">Security</span>
+      </button>
       <button
         type="button"
         onClick={handleLogout}
@@ -337,6 +348,21 @@ export default function App() {
         open={drawerOpen}
         status={status}
         onClose={() => setDrawerOpen(false)}
+      />
+
+      <SecuritySettingsModal
+        open={securityModalOpen}
+        user={currentUser}
+        onClose={() => setSecurityModalOpen(false)}
+        onPasswordChangedReauth={() => {
+          setSecurityModalOpen(false);
+          setCurrentUser(null);
+          setCases([]);
+          setAuditSummary(null);
+          setSessionNotice(
+            "Examiner password updated. Previous sessions were revoked — please sign in with your new password."
+          );
+        }}
       />
     </>
   );

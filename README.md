@@ -1,9 +1,9 @@
-# STRIVE Secure Forensics & Data Sanitization (Sandbox MVP)
+# STRIVE Secure Forensics & Data Sanitization
 
-An integrated, sandbox-confined **Digital Forensics & Data Sanitization Workstation** built for **Windows 11**, combining local Examiner authentication, SQLite case management, tamper-evident hash-chained audit logging, synthetic disk-image generation, controlled logical file overwriting, read-only signature file carving, and JSON/PDF forensic reporting.
+An integrated, sandbox-confined **Digital Forensics & Data Sanitization Workstation** built for **Windows 11**, combining local Examiner authentication, SQLite case management, tamper-evident hash-chained audit logging with Ed25519 Merkle checkpoints, multi-format synthetic disk-image generation (contiguous, fragmented, and FAT32), blind fragmented-file reconstruction, NIST/DoD-mapped file/folder/metadata/virtual-drive sanitization, and cryptographically signed JSON/PDF forensic reporting.
 
 > **Important Scope & Safety Notice**
-> This application is a **controlled educational and forensic demonstration tool**. It operates strictly inside `sandbox_workspace/`, runs completely unprivileged on `127.0.0.1:5000`, and **never** accesses physical drives, partitions, or personal user directories.
+> System/OS boot drives (`C:\` / `PhysicalDrive0`) and direct destructive writes to host physical block devices are **permanently blocked** inside the workstation UI. Storage inventory enumerates attached disks strictly read-only, while active multi-pass sanitization executes exclusively inside `sandbox_workspace/` (`wipe_targets/`, `wipe_targets/folders/`, `wipe_targets/virtual_disks/`).
 
 ---
 
@@ -93,17 +93,20 @@ strive-secure-forensics/
 ├── backend/                     # Python Flask backend
 │   ├── app.py                   # Flask app factory, SPA static serving (127.0.0.1:5000)
 │   ├── healthcheck.py           # Port & /api/health probe for launcher
-│   ├── requirements.txt         # Flask, Werkzeug, ReportLab, pytest, pypdf
-│   ├── core/                    # auth.py, safety.py, crypto.py, db.py, audit.py, errors.py
-│   ├── fixtures/                # sample_builders.py, synthetic_image.py
-│   ├── erasure/                 # planner.py, wiper.py
-│   ├── recovery/                # scanner.py, validator.py, carver.py
-│   ├── reporting/               # collector.py, json_report.py, pdf_report.py, service.py
-│   ├── routes/                  # auth.py, safety.py, cases.py, audit.py, fixtures.py, erasure.py, recovery.py, reports.py
-│   └── tests/                   # Comprehensive pytest + security regression suite
+│   ├── requirements.txt         # Flask, Werkzeug, ReportLab, cryptography, Pillow, pypdf, pytest
+│   ├── core/                    # auth.py, safety.py, crypto.py, db.py, audit.py, signing.py, jobs.py, errors.py
+│   ├── fixtures/                # sample_builders.py, synthetic_image.py (11+ formats, contiguous/fragmented/FAT32)
+│   ├── filesystems/             # partitions.py, parsers.py (MBR/GPT/FAT32/NTFS/ext4), builder.py
+│   ├── erasure/                 # standards.py, metadata_cleaner.py, folder_and_batch.py, planner.py, wiper.py
+│   ├── devices/                 # inventory.py (read-only host disks), drive_eraser.py (Virtual Container & Simulation)
+│   ├── recovery/                # signatures.py, reader.py, validator.py, reassembler.py, classifier.py, scanner.py, carver.py
+│   ├── reporting/               # collector.py, json_report.py, pdf_report.py, service.py (.sig.json signing)
+│   ├── routes/                  # auth, safety, cases, audit, fixtures, filesystems, erasure, devices, recovery, reports, jobs
+│   └── tests/                   # 52-test pytest suite + benchmark_eval.py
 ├── sandbox_workspace/           # Isolated runtime directories (wipe_targets, evidence_images, exports)
-├── data/                        # SQLite database directory (data/forensics.db)
-├── docs/                        # USER_GUIDE.md, DEMO_SCRIPT.md, ARCHITECTURE.md
+├── data/                        # SQLite database directory (data/forensics.db) & keys/ (Ed25519 keypair)
+├── docs/                        # NTRO_REQUIREMENTS_MATRIX.md, TECHNICAL_DOCUMENTATION.md, USER_MANUAL.md,
+│                                # VALIDATION_AND_TESTING.md, PERFORMANCE_EVALUATION.md, STANDARDS_MAPPING.md
 └── src-tauri/                   # Archived Phase 1 Tauri/Rust reference (unused)
 ```
 
@@ -111,9 +114,9 @@ strive-secure-forensics/
 
 ## Honest Technical Limitations
 
-1. **Synthetic Evidence Only**: Evidence images are raw `.img` byte containers created inside `sandbox_workspace/evidence_images/`. The tool does not access physical drives, partitions, or real user files.
-2. **Logical Overwrite vs. Physical SSD Sanitization**: Software overwriting confirms host-visible bytes via read-back only. On SSDs/NVMe drives with wear-leveling, FTL remapping, or TRIM, software overwrites do **not** guarantee physical erasure of all NAND blocks.
-3. **Signature Carving vs. Full Filesystem Recovery**: Recovery scans for `JPEG`, `PNG`, and `PDF` signatures and validates structural framing. It does **not** perform NTFS `$MFT`, FAT32, or exFAT filesystem recovery and cannot guarantee recovery of fragmented or overwritten files.
-4. **Tamper-Evident vs. Immutable Logs**: `SHA-256` hash chaining detects edits, deletions, and reordering of stored records; it does not make a local SQLite file physically immutable if an attacker has full host write access.
-5. **No NIST Certification Claim**: Controlled overwrite profiles are educational demonstrations and do **not** constitute NIST SP 800-88 compliance or certified media sanitization.
+1. **Controlled Sandbox Scope & Physical Host Lock**: Evidence images and overwrite targets operate inside `sandbox_workspace/`. Windows disk inventory reads attached drives strictly read-only, while direct destructive writes to physical host block devices (`PHYSICAL_LIVE`) and OS boot drives are permanently blocked in software; sector-level wiping executes safely against Sandbox Virtual Disk (`.img`) containers or `SIMULATION` mode.
+2. **Logical Overwrite vs. Physical SSD Sanitization**: Software overwriting confirms host-visible bytes via read-back only. On SSDs/NVMe/Flash drives with FTL wear-leveling, over-provisioning, or host OS COW/journaling (`NTFS $LogFile`, `ext4 jbd2`), software overwrites do **not** guarantee physical erasure of retired NAND cells (`NIST_800_88_PURGE_ADVISORY`).
+3. **Carving, Reconstruction & Filesystem Scope**: Carves 11+ formats (`JPEG`, `PNG`, `PDF`, `GIF`, `BMP`, `ZIP`/`DOCX`/`XLSX`, `SQLITE`, `MP4`, `EML`, `PE`, `ELF`), blindly reconstructs 2–3 fragment `PNG`/`JPEG`/`PDF` files, and inspects MBR/GPT/FAT32/NTFS/ext4 metadata read-only; severely overwritten or encrypted multi-extent streams remain unrecoverable (`PARTIAL`/`INVALID`).
+4. **Tamper-Evident Logging & Ed25519 Signatures**: SHA-256 hash chaining paired with Ed25519 Merkle checkpoints and signed report manifests (`.sig.json`) detect retroactive edits, deletions, and recomputed hash-chain forgeries; local key protection relies on filesystem permissions of `data/keys/`.
+5. **No Formal NIST Certification Claim**: Mapped profiles (`NIST_800_88_CLEAR`, `DOD_5220_22_M_3PASS`, `GUTMANN_7PASS_LITE`) demonstrate verification mechanics and do **not** claim accredited third-party NIST/IEEE media sanitization certification.
 

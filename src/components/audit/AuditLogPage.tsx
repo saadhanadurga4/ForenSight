@@ -1,13 +1,16 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { FilePlus2, Loader2, RefreshCw, ShieldCheck } from "lucide-react";
+import { FilePlus2, KeyRound, Loader2, RefreshCw, ShieldCheck } from "lucide-react";
 import {
   addCaseAuditNote,
+  createAuditCheckpoint,
   getCaseAuditLogs,
   verifyAuditChain,
+  verifyAuditCheckpoints,
 } from "../../api/audit";
 import type {
   AuditLogEntry,
   AuditVerificationResult,
+  CheckpointVerifyResult,
   ForensicCase,
 } from "../../types/forensics";
 import {
@@ -38,6 +41,10 @@ export function AuditLogPage({ activeCase }: AuditLogPageProps) {
   const [verification, setVerification] =
     useState<AuditVerificationResult | null>(null);
   const [verifying, setVerifying] = useState(false);
+
+  const [checkpointStatus, setCheckpointStatus] =
+    useState<CheckpointVerifyResult | null>(null);
+  const [checkpointBusy, setCheckpointBusy] = useState(false);
 
   const [noteText, setNoteText] = useState("");
   const [addingNote, setAddingNote] = useState(false);
@@ -84,6 +91,37 @@ export function AuditLogPage({ activeCase }: AuditLogPageProps) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
       setVerifying(false);
+    }
+  }
+
+  async function handleCreateCheckpoint() {
+    setCheckpointBusy(true);
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    try {
+      const ck = await createAuditCheckpoint();
+      const verified = await verifyAuditCheckpoints();
+      setCheckpointStatus(verified);
+      setSuccessMsg(
+        `Signed Ed25519 Merkle Checkpoint ${ck.checkpoint_id} at Seq #${ck.head_sequence} (Root ${ck.merkle_root.slice(0, 12)}...).`
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCheckpointBusy(false);
+    }
+  }
+
+  async function handleVerifyCheckpoints() {
+    setCheckpointBusy(true);
+    setErrorMsg(null);
+    try {
+      const verified = await verifyAuditCheckpoints();
+      setCheckpointStatus(verified);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCheckpointBusy(false);
     }
   }
 
@@ -193,20 +231,65 @@ export function AuditLogPage({ activeCase }: AuditLogPageProps) {
           </button>
         </div>
 
-        <button
-          type="button"
-          disabled={verifying}
-          onClick={handleVerifyIntegrity}
-          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:opacity-50 text-xs font-medium text-white transition"
-        >
-          {verifying ? (
-            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-          ) : (
-            <ShieldCheck className="w-3.5 h-3.5" />
-          )}
-          <span>{verifying ? "Verifying..." : "Verify Chain Integrity"}</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={checkpointBusy}
+            onClick={handleCreateCheckpoint}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded border border-[#CBD5E1] bg-white hover:bg-[#F1F5F9] disabled:opacity-50 text-xs font-medium text-[#0F172A] transition"
+          >
+            <KeyRound className="w-3.5 h-3.5 text-[#1D4ED8]" />
+            <span>Sign Merkle Checkpoint</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={checkpointBusy}
+            onClick={handleVerifyCheckpoints}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded border border-[#CBD5E1] bg-white hover:bg-[#F1F5F9] disabled:opacity-50 text-xs font-medium text-[#334155] transition"
+          >
+            <span>Verify Checkpoints</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={verifying}
+            onClick={handleVerifyIntegrity}
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:opacity-50 text-xs font-medium text-white transition"
+          >
+            {verifying ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <ShieldCheck className="w-3.5 h-3.5" />
+            )}
+            <span>{verifying ? "Verifying..." : "Verify Chain Integrity"}</span>
+          </button>
+        </div>
       </div>
+
+      {checkpointStatus && (
+        <InlineAlert
+          tone={checkpointStatus.all_valid ? "success" : "error"}
+          title={
+            checkpointStatus.checkpoint_count === 0
+              ? "No Ed25519 Merkle Checkpoints Signed Yet"
+              : checkpointStatus.all_valid
+              ? `Ed25519 MERKLE CHECKPOINTS VERIFIED — ${checkpointStatus.checkpoint_count} checkpoint(s) valid`
+              : "CHECKPOINT SIGNATURE OR MERKLE ROOT MISMATCH DETECTED"
+          }
+        >
+          {checkpointStatus.checkpoints.length > 0 && (
+            <div className="mt-1.5 space-y-1 font-mono text-[11px]">
+              {checkpointStatus.checkpoints.slice(0, 3).map((ck) => (
+                <div key={ck.checkpoint_id}>
+                  {ck.checkpoint_id} · Seq #1..#{ck.head_sequence} · Key {ck.key_id} · Root {ck.merkle_root.slice(0, 16)}... ·{" "}
+                  {ck.valid ? "SIGNATURE VALID" : ck.error || "INVALID"}
+                </div>
+              ))}
+            </div>
+          )}
+        </InlineAlert>
+      )}
 
       {/* Integrity Verification Output */}
       {verification && (

@@ -13,6 +13,7 @@ export async function apiFetch<T>(
     credentials: "same-origin",
     headers: {
       "Content-Type": "application/json",
+      "X-STRIVE-CSRF": "1",
       ...(options?.headers ?? {}),
     },
     ...options,

@@ -25,15 +25,25 @@ import {
   StatusPill,
   type TableColumn,
 } from "../ui";
+import {
+  DriveEraserPanel,
+  FolderAndBatchPanel,
+  MetadataScrubberPanel,
+} from "./AdvancedErasurePanels";
 
 interface SecureErasurePageProps {
   activeCase: ForensicCase | null;
   onSelectActiveCase: (c: ForensicCase | null) => void;
 }
 
+type ErasureTab = "single" | "folder_batch" | "metadata" | "drives";
+
 export function SecureErasurePage({ activeCase }: SecureErasurePageProps) {
   const selectedCaseId = activeCase?.case_id ?? "";
   const isClosedCase = activeCase?.status === "Closed";
+
+  const [activeTab, setActiveTab] = useState<ErasureTab>("single");
+  const [unlinkAfterWipe, setUnlinkAfterWipe] = useState(false);
 
   const [targets, setTargets] = useState<RegisteredWipeTarget[]>([]);
   const [loadingTargets, setLoadingTargets] = useState(false);
@@ -162,6 +172,8 @@ export function SecureErasurePage({ activeCase }: SecureErasurePageProps) {
         plan_id: dryRunPlan.plan_id,
         confirmed: confirmChecked,
         confirm_filename: confirmFilename,
+        unlink_after_wipe: unlinkAfterWipe,
+        rename_obfuscate: unlinkAfterWipe,
       });
       setLatestResult(res);
       setDryRunPlan(null);
@@ -229,7 +241,51 @@ export function SecureErasurePage({ activeCase }: SecureErasurePageProps) {
         </InlineAlert>
       )}
 
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+      <div className="flex flex-wrap items-center gap-1 rounded-md border border-[#E2E8F0] bg-white p-1 text-xs">
+        {(
+          [
+            ["single", "Single File & Standards"],
+            ["folder_batch", "Folder & Batch Erasure"],
+            ["metadata", "Metadata Scrubber"],
+            ["drives", "Drive & Virtual Disk Eraser"],
+          ] as [ErasureTab, string][]
+        ).map(([tab, label]) => (
+          <button
+            key={tab}
+            type="button"
+            onClick={() => setActiveTab(tab)}
+            className={`px-3 py-1.5 rounded text-xs font-medium transition ${
+              activeTab === tab
+                ? "bg-[#EFF6FF] text-[#1D4ED8] border border-[#BFDBFE]"
+                : "text-[#475569] hover:bg-[#F8FAFC]"
+            }`}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {activeTab === "folder_batch" ? (
+        <FolderAndBatchPanel
+          caseId={selectedCaseId}
+          isClosedCase={isClosedCase}
+          targets={targets}
+          onRefreshCaseData={() => refreshData(selectedCaseId)}
+        />
+      ) : activeTab === "metadata" ? (
+        <MetadataScrubberPanel
+          caseId={selectedCaseId}
+          isClosedCase={isClosedCase}
+          targets={targets}
+          onRefreshCaseData={() => refreshData(selectedCaseId)}
+        />
+      ) : activeTab === "drives" ? (
+        <DriveEraserPanel
+          caseId={selectedCaseId}
+          isClosedCase={isClosedCase}
+        />
+      ) : (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
         {/* Left: 3-Stage Linear Sanitization Pipeline */}
         <section className="lg:col-span-5 rounded-md border border-[#E2E8F0] bg-white p-4 space-y-4">
           <SectionHeader
@@ -284,8 +340,10 @@ export function SecureErasurePage({ activeCase }: SecureErasurePageProps) {
                   className="rounded border border-[#CBD5E1] bg-white px-2 py-1.5 text-xs"
                 >
                   <option value="TEXT">TEXT</option>
-                  <option value="PNG">PNG</option>
-                  <option value="PDF">PDF</option>
+                  <option value="PNG">PNG (with tEXt metadata)</option>
+                  <option value="JPEG">JPEG (with EXIF APP1)</option>
+                  <option value="PDF">PDF (with /Info metadata)</option>
+                  <option value="DOCX">DOCX (with docProps)</option>
                   <option value="BINARY">BINARY</option>
                 </select>
               </div>
@@ -344,14 +402,31 @@ export function SecureErasurePage({ activeCase }: SecureErasurePageProps) {
                 className="w-full rounded border border-[#CBD5E1] bg-white px-2.5 py-1.5 text-xs text-[#0F172A]"
               >
                 <option value="ZERO_FILL">Zero Fill (1-Pass 0x00)</option>
+                <option value="NIST_CLEAR">NIST SP 800-88 Clear (1-Pass + Verify)</option>
                 <option value="CSPRNG_FILL">
                   CSPRNG Fill (1-Pass Secure Random)
                 </option>
                 <option value="THREE_PASS">
                   3-Pass Overwrite (0x00 → 0xFF → CSPRNG)
                 </option>
+                <option value="DOD_3PASS">
+                  DoD 5220.22-M (3-Pass Verification Profile)
+                </option>
+                <option value="GUTMANN_7PASS">
+                  Extended 7-Pass Deterministic + CSPRNG
+                </option>
               </select>
             </div>
+
+            <label className="flex items-center gap-2 text-[11px] text-[#334155]">
+              <input
+                type="checkbox"
+                checked={unlinkAfterWipe}
+                onChange={(e) => setUnlinkAfterWipe(e.target.checked)}
+                className="accent-[#1D4ED8]"
+              />
+              <span>Rename-obfuscate, truncate, and unlink after verification</span>
+            </label>
 
             <button
               type="submit"
@@ -474,6 +549,7 @@ export function SecureErasurePage({ activeCase }: SecureErasurePageProps) {
           </section>
         </div>
       </div>
+      )}
 
       <ConfirmModal
         open={confirmModalOpen}

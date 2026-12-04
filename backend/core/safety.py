@@ -116,6 +116,29 @@ class SandboxGuard:
 
         return canon
 
+    def resolve_wipe_target_dir(self, candidate: str) -> Path:
+        anchored = self._anchor_candidate(candidate)
+        pre_resolved = anchored.resolve(strict=False)
+        if not pre_resolved.is_relative_to(self.wipe_targets_dir) or pre_resolved == self.wipe_targets_dir:
+            raise SafetyViolation(
+                f"Wipe folder must be strictly inside {display_path(self.wipe_targets_dir)}"
+            )
+        if not anchored.exists():
+            raise NotFound(f"Target folder does not exist: {candidate}")
+
+        canon = anchored.resolve(strict=True)
+        if not canon.is_relative_to(self.wipe_targets_dir) or canon == self.wipe_targets_dir:
+            raise SafetyViolation(
+                f"Wipe folder must be strictly inside {display_path(self.wipe_targets_dir)}"
+            )
+
+        self._ensure_no_symlink_chain(anchored, self.wipe_targets_dir)
+
+        if not canon.is_dir():
+            raise InvalidInput("Wipe folder target must be a directory")
+
+        return canon
+
     def resolve_evidence_file_readonly(self, candidate: str) -> Path:
         anchored = self._anchor_candidate(candidate)
         if not anchored.exists():

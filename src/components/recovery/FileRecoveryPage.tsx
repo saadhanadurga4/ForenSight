@@ -45,6 +45,11 @@ export function FileRecoveryPage({ activeCase }: FileRecoveryPageProps) {
   const [loadingData, setLoadingData] = useState(false);
 
   const [activeTab, setActiveTab] = useState<WorkbenchTab>("candidates");
+  const [enableReassembly, setEnableReassembly] = useState(true);
+  const [filterType, setFilterType] = useState("ALL");
+  const [filterStatus, setFilterStatus] = useState("ALL");
+  const [fragmentedOnly, setFragmentedOnly] = useState(false);
+  const [sortBy, setSortBy] = useState<"offset" | "confidence" | "size">("offset");
   const [scanning, setScanning] = useState(false);
   const [activeScan, setActiveScan] = useState<RecoveryScan | null>(null);
   const [scans, setScans] = useState<RecoveryScan[]>([]);
@@ -109,6 +114,7 @@ export function FileRecoveryPage({ activeCase }: FileRecoveryPageProps) {
       const scan = await startRecoveryScan({
         case_id: selectedCaseId,
         fixture_id: selectedFixtureId,
+        enable_fragment_reassembly: enableReassembly,
       });
       setActiveScan(scan);
       setActiveTab("candidates");
@@ -211,11 +217,26 @@ export function FileRecoveryPage({ activeCase }: FileRecoveryPageProps) {
     },
     {
       key: "status",
-      header: "Validation",
+      header: "Validation & Confidence",
       render: (c) => (
-        <StatusPill tone={statusTone(c.validation_status)}>
-          {c.validation_status}
-        </StatusPill>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <StatusPill tone={statusTone(c.validation_status)}>
+            {c.validation_status}
+          </StatusPill>
+          {c.confidence_score !== undefined && c.confidence_score !== null && (
+            <span className="font-mono text-[11px] font-semibold text-[#0F172A]">
+              {c.confidence_score}%
+            </span>
+          )}
+          {c.is_fragmented && (
+            <StatusPill tone="info">
+              {c.fragment_count ?? 2} frags
+            </StatusPill>
+          )}
+          {Boolean(c.metadata?.is_duplicate) && (
+            <StatusPill tone="warning">DUP</StatusPill>
+          )}
+        </div>
       ),
     },
     {
@@ -347,6 +368,16 @@ export function FileRecoveryPage({ activeCase }: FileRecoveryPageProps) {
             )}
           </select>
 
+          <label className="inline-flex items-center gap-1.5 text-xs text-[#334155] px-1">
+            <input
+              type="checkbox"
+              checked={enableReassembly}
+              onChange={(e) => setEnableReassembly(e.target.checked)}
+              className="accent-[#1D4ED8]"
+            />
+            <span>Reassemble Fragments</span>
+          </label>
+
           <button
             type="button"
             disabled={
@@ -420,23 +451,90 @@ export function FileRecoveryPage({ activeCase }: FileRecoveryPageProps) {
       {/* Main Split Workbench */}
       {activeTab === "candidates" ? (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
-          <div className="lg:col-span-7 space-y-2">
+          <div className="lg:col-span-7 space-y-2.5">
+            {activeScan && (activeScan.bad_sector_count ?? 0) > 0 && (
+              <InlineAlert tone="warning">
+                Bad sectors encountered and zero-filled cleanly during scan:{" "}
+                {activeScan.bad_sectors?.join(", ")}
+              </InlineAlert>
+            )}
+
+            <div className="flex flex-wrap items-center gap-2 rounded border border-[#E2E8F0] bg-white p-2 text-xs">
+              <select
+                value={filterType}
+                onChange={(e) => setFilterType(e.target.value)}
+                className="rounded border border-[#CBD5E1] px-2 py-1 text-[11px]"
+              >
+                <option value="ALL">All Formats</option>
+                {Array.from(
+                  new Set((activeScan?.candidates ?? []).map((c) => c.file_type))
+                ).map((ft) => (
+                  <option key={ft} value={ft}>
+                    {ft}
+                  </option>
+                ))}
+              </select>
+              <select
+                value={filterStatus}
+                onChange={(e) => setFilterStatus(e.target.value)}
+                className="rounded border border-[#CBD5E1] px-2 py-1 text-[11px]"
+              >
+                <option value="ALL">All Statuses</option>
+                <option value="VALIDATED">VALIDATED</option>
+                <option value="PARTIAL">PARTIAL</option>
+                <option value="INVALID">INVALID</option>
+              </select>
+              <select
+                value={sortBy}
+                onChange={(e) =>
+                  setSortBy(e.target.value as "offset" | "confidence" | "size")
+                }
+                className="rounded border border-[#CBD5E1] px-2 py-1 text-[11px]"
+              >
+                <option value="offset">Sort: Disk Offset</option>
+                <option value="confidence">Sort: Confidence High→Low</option>
+                <option value="size">Sort: Size High→Low</option>
+              </select>
+              <label className="inline-flex items-center gap-1 text-[11px] text-[#334155]">
+                <input
+                  type="checkbox"
+                  checked={fragmentedOnly}
+                  onChange={(e) => setFragmentedOnly(e.target.checked)}
+                  className="accent-[#1D4ED8]"
+                />
+                <span>Fragmented Only</span>
+              </label>
+            </div>
+
             <DataTable
               columns={candidateCols}
-              rows={activeScan?.candidates ?? []}
+              rows={(activeScan?.candidates ?? [])
+                .filter(
+                  (c) =>
+                    (filterType === "ALL" || c.file_type === filterType) &&
+                    (filterStatus === "ALL" ||
+                      c.validation_status === filterStatus) &&
+                    (!fragmentedOnly || Boolean(c.is_fragmented))
+                )
+                .sort((a, b) =>
+                  sortBy === "confidence"
+                    ? (b.confidence_score ?? 0) - (a.confidence_score ?? 0)
+                    : sortBy === "size"
+                    ? b.carved_size - a.carved_size
+                    : a.start_offset - b.start_offset
+                )}
               rowKey={(c) => c.candidate_id}
               selectedKey={selectedCandidate?.candidate_id ?? null}
               onRowClick={handleInspectCandidate}
               emptyMessage={
                 activeScan
-                  ? "No JPEG, PNG, or PDF signatures found in this image."
+                  ? "No matching carved candidates found for active filters."
                   : "Select a synthetic .img file and click 'Start Read-Only Scan', or open a previous scan from the Scans tab."
               }
               maxHeightClass="max-h-[460px]"
             />
             <p className="text-[11px] text-[#64748B]">
-              Signature carving over synthetic containers only (JPEG, PNG, PDF).
-              Does not perform full NTFS/FAT32/exFAT filesystem recovery.
+              Multi-format read-only carving (JPEG, PNG, PDF, GIF, BMP, ZIP/DOCX, SQLite, MP4, EML, PE, ELF) with blind PNG/JPEG/PDF fragment reassembly and confidence scoring.
             </p>
           </div>
 
@@ -483,7 +581,58 @@ export function FileRecoveryPage({ activeCase }: FileRecoveryPageProps) {
                       prefixChars={16}
                     />
                   </div>
+                  {selectedCandidate.confidence_score !== undefined &&
+                    selectedCandidate.confidence_score !== null && (
+                      <div className="pt-1 space-y-1">
+                        <div className="flex justify-between">
+                          <span className="text-[#64748B]">
+                            Confidence Score
+                          </span>
+                          <span className="font-mono font-semibold text-[#0F172A]">
+                            {selectedCandidate.confidence_score}% (
+                            {selectedCandidate.reconstruction_method ??
+                              "CONTIGUOUS"}
+                            )
+                          </span>
+                        </div>
+                        <div className="w-full h-1.5 rounded bg-[#E2E8F0] overflow-hidden">
+                          <div
+                            className="h-full bg-[#1D4ED8]"
+                            style={{
+                              width: `${Math.min(
+                                100,
+                                Math.max(0, selectedCandidate.confidence_score)
+                              )}%`,
+                            }}
+                          />
+                        </div>
+                      </div>
+                    )}
                 </div>
+
+                {selectedCandidate.is_fragmented &&
+                  selectedCandidate.fragments &&
+                  selectedCandidate.fragments.length > 0 && (
+                    <div className="rounded border border-[#BFDBFE] bg-[#F8FAFC] p-3 space-y-1.5">
+                      <div className="font-semibold text-[#0F172A] text-[11px]">
+                        Reconstructed Fragment Map (
+                        {selectedCandidate.fragments.length} clusters)
+                      </div>
+                      <div className="max-h-32 overflow-y-auto space-y-1 font-mono text-[11px]">
+                        {selectedCandidate.fragments.map((fr) => (
+                          <div
+                            key={fr.seq_index}
+                            className="flex justify-between bg-white px-2 py-1 rounded border border-[#E2E8F0]"
+                          >
+                            <span>
+                              #{fr.seq_index}: {fr.start_offset}..{fr.end_offset}
+                            </span>
+                            <span>{fr.length} B</span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
 
                 {/* Structured Metadata Summary + Collapsible Raw JSON */}
                 <details className="rounded border border-[#E2E8F0] bg-[#F8FAFC] p-2.5">

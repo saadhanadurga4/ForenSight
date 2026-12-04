@@ -1,8 +1,13 @@
 from dataclasses import dataclass
 import hashlib
+import io
+import os
 import re
+import sqlite3
 import struct
+import tempfile
 from typing import BinaryIO
+import zipfile
 import zlib
 
 DEFAULT_MAX_CARVE_BYTES = 16 * 1024 * 1024  # 16 MB per candidate cap
@@ -194,6 +199,8 @@ def carve_and_validate_jpeg(
     eoi_seen = False
     width = None
     height = None
+    dri = None
+    sos_data_offset = None
     markers_seen: list[str] = []
     failure_reason: str | None = None
 
@@ -243,6 +250,11 @@ def carve_and_validate_jpeg(
             dqt_seen = True
         elif m == 0xC4:
             dht_seen = True
+        elif m == 0xDD and seg_len >= 4:
+            fh.seek(pos + 2)
+            dri_data = fh.read(2)
+            if len(dri_data) == 2:
+                dri = struct.unpack(">H", dri_data)[0]
         elif m in (0xC0, 0xC1, 0xC2):
             sof_seen = True
             if seg_len >= 7:
@@ -255,6 +267,8 @@ def carve_and_validate_jpeg(
 
         if m == 0xDA:  # SOS -> scan entropy-coded data until non-stuffed non-RST marker
             sos_seen = True
+            if sos_data_offset is None:
+                sos_data_offset = pos
             scan_pos = pos
             prev_ff = False
             found_next_marker = False
@@ -310,6 +324,20 @@ def carve_and_validate_jpeg(
     if width is not None and height is not None:
         meta["width"] = width
         meta["height"] = height
+
+    if eoi_seen and sof_seen and sos_seen and failure_reason is None:
+        if dri and dri > 0 and width and height and sos_data_offset is not None and carved_size <= 512 * 1024:
+            from backend.recovery.reassembler import _count_valid_jpeg_rsts
+
+            fh.seek(sos_data_offset)
+            ent_slice = fh.read(max(0, end_offset - sos_data_offset))
+            rst_cnt, rst_ok = _count_valid_jpeg_rsts(ent_slice)
+            expected_rst = max(0, (((width + 7) // 8) * ((height + 7) // 8) - 1) // dri)
+            if (not rst_ok) or (rst_cnt != expected_rst):
+                eoi_seen = False
+                failure_reason = (
+                    f"JPEG DRI restart interval mismatch (found {rst_cnt} RST markers, expected {expected_rst}; stream fragmented)."
+                )
 
     if eoi_seen and sof_seen and sos_seen and failure_reason is None:
         status = "VALIDATED"
@@ -420,7 +448,7 @@ def carve_and_validate_pdf(
         ),
     }
 
-    if eof_rel_end is not None and has_obj and (xref_offset_valid or (has_xref_keyword and has_trailer)):
+    if eof_rel_end is not None and has_obj and (xref_offset_valid or (not sx_match and has_xref_keyword and has_trailer)):
         status = "VALIDATED"
         detail = (
             f"Validated PDF {pdf_version} header, object blocks, "
@@ -446,4 +474,582 @@ def carve_and_validate_pdf(
         validation_detail=detail,
         metadata=meta,
     )
+
+
+def carve_and_validate_gif(
+    fh: BinaryIO,
+    start_offset: int,
+    image_size: int,
+    max_carve_bytes: int = DEFAULT_MAX_CARVE_BYTES,
+) -> CarvedCandidate:
+    """Carves and structurally validates a GIF87a/GIF89a candidate via Pillow decode & trailer 0x3B."""
+    fh.seek(start_offset)
+    hdr = fh.read(13)
+    if len(hdr) < 13 or hdr[:6] not in (b"GIF87a", b"GIF89a"):
+        return CarvedCandidate(
+            file_type="GIF",
+            start_offset=start_offset,
+            end_offset=start_offset + len(hdr),
+            carved_size=len(hdr),
+            candidate_sha256=hashlib.sha256(hdr).hexdigest(),
+            validation_status="INVALID",
+            validation_detail="Truncated or invalid GIF logical screen descriptor.",
+            metadata={},
+        )
+
+    width, height = struct.unpack("<HH", hdr[6:10])
+    limit = min(image_size, start_offset + max_carve_bytes)
+    fh.seek(start_offset)
+    buf = fh.read(min(2 * 1024 * 1024, limit - start_offset))
+
+    # Locate first valid GIF trailer where Pillow decodes completely
+    trailer_end = None
+    search_from = 13
+    from PIL import Image
+
+    while True:
+        idx = buf.find(b";", search_from)
+        if idx == -1:
+            break
+        candidate_slice = buf[: idx + 1]
+        try:
+            with Image.open(io.BytesIO(candidate_slice)) as im:
+                im.load()
+            trailer_end = idx + 1
+            break
+        except Exception:
+            search_from = idx + 1
+            if search_from - 13 > 524288:
+                break
+
+    if trailer_end is None:
+        return CarvedCandidate(
+            file_type="GIF",
+            start_offset=start_offset,
+            end_offset=start_offset + min(len(buf), 512),
+            carved_size=min(len(buf), 512),
+            candidate_sha256=hashlib.sha256(buf[: min(len(buf), 512)]).hexdigest(),
+            validation_status="PARTIAL",
+            validation_detail="GIF header found but complete LZW frame + 0x3B trailer could not decode.",
+            metadata={"width": width, "height": height, "pillow_decoded": False},
+        )
+
+    gif_bytes = buf[:trailer_end]
+    return CarvedCandidate(
+        file_type="GIF",
+        start_offset=start_offset,
+        end_offset=start_offset + trailer_end,
+        carved_size=trailer_end,
+        candidate_sha256=hashlib.sha256(gif_bytes).hexdigest(),
+        validation_status="VALIDATED",
+        validation_detail=f"Validated {hdr[:6].decode('ascii')} ({width}x{height}) via trailer 0x3B and Pillow decode.",
+        metadata={"width": width, "height": height, "pillow_decoded": True, "version": hdr[:6].decode("ascii")},
+    )
+
+
+def carve_and_validate_bmp(
+    fh: BinaryIO,
+    start_offset: int,
+    image_size: int,
+    max_carve_bytes: int = DEFAULT_MAX_CARVE_BYTES,
+) -> CarvedCandidate:
+    """Carves and validates a Windows BMP file via BITMAPFILEHEADER + DIB header + Pillow."""
+    fh.seek(start_offset)
+    hdr = fh.read(54)
+    if len(hdr) < 26 or hdr[:2] != b"BM":
+        return CarvedCandidate(
+            file_type="BMP",
+            start_offset=start_offset,
+            end_offset=start_offset + len(hdr),
+            carved_size=len(hdr),
+            candidate_sha256=hashlib.sha256(hdr).hexdigest(),
+            validation_status="INVALID",
+            validation_detail="Truncated BMP file header.",
+            metadata={},
+        )
+
+    bf_size, res1, res2, bf_off = struct.unpack("<IHHI", hdr[2:14])
+    dib_size = struct.unpack("<I", hdr[14:18])[0]
+    if res1 != 0 or res2 != 0 or dib_size not in (12, 40, 52, 56, 64, 108, 124) or bf_off >= bf_size or bf_size < 26:
+        return CarvedCandidate(
+            file_type="BMP",
+            start_offset=start_offset,
+            end_offset=start_offset + min(54, len(hdr)),
+            carved_size=min(54, len(hdr)),
+            candidate_sha256=hashlib.sha256(hdr[: min(54, len(hdr))]).hexdigest(),
+            validation_status="INVALID",
+            validation_detail="Invalid BMP BITMAPFILEHEADER or DIB header dimensions.",
+            metadata={"dib_size": dib_size, "bf_size": bf_size},
+        )
+
+    limit = min(image_size, start_offset + max_carve_bytes)
+    if start_offset + bf_size > limit:
+        trunc = hdr[: min(len(hdr), 54)]
+        return CarvedCandidate(
+            file_type="BMP",
+            start_offset=start_offset,
+            end_offset=start_offset + len(trunc),
+            carved_size=len(trunc),
+            candidate_sha256=hashlib.sha256(trunc).hexdigest(),
+            validation_status="PARTIAL",
+            validation_detail="BMP header valid but declared bfSize exceeds evidence image bounds.",
+            metadata={"dib_size": dib_size, "declared_size": bf_size},
+        )
+
+    fh.seek(start_offset)
+    bmp_bytes = fh.read(bf_size)
+    from PIL import Image
+
+    try:
+        with Image.open(io.BytesIO(bmp_bytes)) as im:
+            im.load()
+            w, h = im.size
+        return CarvedCandidate(
+            file_type="BMP",
+            start_offset=start_offset,
+            end_offset=start_offset + bf_size,
+            carved_size=bf_size,
+            candidate_sha256=hashlib.sha256(bmp_bytes).hexdigest(),
+            validation_status="VALIDATED",
+            validation_detail=f"Validated BMP ({w}x{h}, {bf_size} bytes) via DIB header and Pillow decode.",
+            metadata={"width": w, "height": h, "dib_size": dib_size, "pillow_decoded": True},
+        )
+    except Exception:
+        return CarvedCandidate(
+            file_type="BMP",
+            start_offset=start_offset,
+            end_offset=start_offset + bf_size,
+            carved_size=bf_size,
+            candidate_sha256=hashlib.sha256(bmp_bytes).hexdigest(),
+            validation_status="PARTIAL",
+            validation_detail="BMP header sizes present but pixel buffer failed Pillow decode.",
+            metadata={"dib_size": dib_size, "pillow_decoded": False},
+        )
+
+
+def carve_and_validate_zip_or_ooxml(
+    fh: BinaryIO,
+    start_offset: int,
+    image_size: int,
+    max_carve_bytes: int = DEFAULT_MAX_CARVE_BYTES,
+) -> CarvedCandidate:
+    """Carves a ZIP/DOCX/XLSX archive by locating EOCD PK\\x05\\x06 and running ZipFile CRC check."""
+    limit = min(image_size, start_offset + min(max_carve_bytes, 8 * 1024 * 1024))
+    fh.seek(start_offset)
+    buf = fh.read(limit - start_offset)
+    if not buf.startswith(b"PK\x03\x04"):
+        return CarvedCandidate(
+            file_type="ZIP",
+            start_offset=start_offset,
+            end_offset=start_offset + min(4, len(buf)),
+            carved_size=min(4, len(buf)),
+            candidate_sha256=hashlib.sha256(buf[:4]).hexdigest(),
+            validation_status="INVALID",
+            validation_detail="ZIP local file header mismatch.",
+            metadata={},
+        )
+
+    pos = 4
+    while pos < len(buf):
+        eocd_idx = buf.find(b"PK\x05\x06", pos)
+        if eocd_idx == -1 or eocd_idx + 22 > len(buf):
+            break
+        comment_len = struct.unpack("<H", buf[eocd_idx + 20 : eocd_idx + 22])[0]
+        cd_size, cd_offset = struct.unpack("<II", buf[eocd_idx + 12 : eocd_idx + 20])
+        total_len = eocd_idx + 22 + comment_len
+        if total_len <= len(buf) and (cd_offset + cd_size == eocd_idx):
+            cand_bytes = buf[:total_len]
+            try:
+                with zipfile.ZipFile(io.BytesIO(cand_bytes), "r") as zf:
+                    bad = zf.testzip()
+                    names = zf.namelist()
+                detected_type = "ZIP"
+                if "[Content_Types].xml" in names:
+                    if any(n.startswith("word/") for n in names):
+                        detected_type = "DOCX"
+                    elif any(n.startswith("xl/") for n in names):
+                        detected_type = "XLSX"
+                status = "VALIDATED" if bad is None and len(names) > 0 else "PARTIAL"
+                detail = (
+                    f"Validated {detected_type} archive ({len(names)} entries, EOCD verified, CRC check OK)."
+                    if status == "VALIDATED"
+                    else f"{detected_type} archive EOCD parsed but CRC error detected on '{bad}'."
+                )
+                return CarvedCandidate(
+                    file_type=detected_type,
+                    start_offset=start_offset,
+                    end_offset=start_offset + total_len,
+                    carved_size=total_len,
+                    candidate_sha256=hashlib.sha256(cand_bytes).hexdigest(),
+                    validation_status=status,
+                    validation_detail=detail,
+                    metadata={"entry_count": len(names), "entries_sample": names[:12], "crc_ok": bad is None},
+                )
+            except Exception:
+                pass
+        pos = eocd_idx + 4
+
+    sample = buf[: min(len(buf), 1024)]
+    return CarvedCandidate(
+        file_type="ZIP",
+        start_offset=start_offset,
+        end_offset=start_offset + len(sample),
+        carved_size=len(sample),
+        candidate_sha256=hashlib.sha256(sample).hexdigest(),
+        validation_status="PARTIAL",
+        validation_detail="ZIP local header found but valid EOCD central directory could not be verified.",
+        metadata={},
+    )
+
+
+def carve_and_validate_sqlite(
+    fh: BinaryIO,
+    start_offset: int,
+    image_size: int,
+    max_carve_bytes: int = DEFAULT_MAX_CARVE_BYTES,
+) -> CarvedCandidate:
+    """Carves and validates a SQLite 3 database via page-size * page-count and PRAGMA integrity_check."""
+    fh.seek(start_offset)
+    hdr = fh.read(100)
+    if len(hdr) < 100 or not hdr.startswith(b"SQLite format 3\x00"):
+        return CarvedCandidate(
+            file_type="SQLITE",
+            start_offset=start_offset,
+            end_offset=start_offset + len(hdr),
+            carved_size=len(hdr),
+            candidate_sha256=hashlib.sha256(hdr).hexdigest(),
+            validation_status="INVALID",
+            validation_detail="Truncated SQLite 3 file header.",
+            metadata={},
+        )
+
+    raw_ps = struct.unpack(">H", hdr[16:18])[0]
+    page_size = 65536 if raw_ps == 1 else raw_ps
+    page_count = struct.unpack(">I", hdr[28:32])[0]
+    if page_size < 512 or (page_size & (page_size - 1)) != 0 or page_count <= 0:
+        return CarvedCandidate(
+            file_type="SQLITE",
+            start_offset=start_offset,
+            end_offset=start_offset + 100,
+            carved_size=100,
+            candidate_sha256=hashlib.sha256(hdr).hexdigest(),
+            validation_status="INVALID",
+            validation_detail="Invalid SQLite page_size or page_count header field.",
+            metadata={"page_size": page_size, "page_count": page_count},
+        )
+
+    total_size = page_size * page_count
+    limit = min(image_size, start_offset + max_carve_bytes)
+    if start_offset + total_size > limit:
+        return CarvedCandidate(
+            file_type="SQLITE",
+            start_offset=start_offset,
+            end_offset=start_offset + 100,
+            carved_size=100,
+            candidate_sha256=hashlib.sha256(hdr).hexdigest(),
+            validation_status="PARTIAL",
+            validation_detail="SQLite header valid but declared database pages exceed carve/image bounds.",
+            metadata={"page_size": page_size, "page_count": page_count},
+        )
+
+    fh.seek(start_offset)
+    db_bytes = fh.read(total_size)
+    integrity_ok = False
+    table_names: list[str] = []
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tf:
+            tf.write(db_bytes)
+            tmp_path = tf.name
+        conn = sqlite3.connect(tmp_path)
+        try:
+            chk = conn.execute("PRAGMA integrity_check").fetchone()
+            integrity_ok = bool(chk and chk[0] == "ok")
+            table_names = [
+                r[0]
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            ]
+        finally:
+            conn.close()
+    except Exception:
+        integrity_ok = False
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+    status = "VALIDATED" if integrity_ok else "PARTIAL"
+    return CarvedCandidate(
+        file_type="SQLITE",
+        start_offset=start_offset,
+        end_offset=start_offset + total_size,
+        carved_size=total_size,
+        candidate_sha256=hashlib.sha256(db_bytes).hexdigest(),
+        validation_status=status,
+        validation_detail=(
+            f"Validated SQLite 3 database ({page_count} pages x {page_size} B, tables={table_names}) via PRAGMA integrity_check."
+            if integrity_ok
+            else "SQLite 3 header parsed but PRAGMA integrity_check failed."
+        ),
+        metadata={"page_size": page_size, "page_count": page_count, "tables": table_names, "integrity_ok": integrity_ok},
+    )
+
+
+def carve_and_validate_mp4(
+    fh: BinaryIO,
+    start_offset: int,
+    image_size: int,
+    max_carve_bytes: int = DEFAULT_MAX_CARVE_BYTES,
+) -> CarvedCandidate:
+    """Carves an ISO Base Media (MP4) stream by walking length-prefixed BMFF boxes starting with ftyp."""
+    limit = min(image_size, start_offset + max_carve_bytes)
+    pos = start_offset
+    boxes: list[str] = []
+    valid_box_types = {b"ftyp", b"free", b"skip", b"wide", b"moov", b"mdat", b"meta", b"uuid", b"pdin"}
+
+    while pos + 8 <= limit:
+        fh.seek(pos)
+        bhdr = fh.read(8)
+        if len(bhdr) < 8:
+            break
+        bsize = struct.unpack(">I", bhdr[:4])[0]
+        btype = bhdr[4:8]
+        if btype not in valid_box_types or bsize < 8 or pos + bsize > limit:
+            break
+        boxes.append(btype.decode("ascii", "replace"))
+        pos += bsize
+
+    carved_size = max(16, pos - start_offset)
+    fh.seek(start_offset)
+    mp4_bytes = fh.read(carved_size)
+    if "ftyp" in boxes and ("moov" in boxes or "mdat" in boxes):
+        status = "VALIDATED"
+        detail = f"Validated ISO BMFF/MP4 boxes: {' -> '.join(boxes)} ({carved_size} bytes)."
+    elif "ftyp" in boxes:
+        status = "PARTIAL"
+        detail = "MP4 ftyp header present but moov/mdat boxes are incomplete."
+    else:
+        status = "INVALID"
+        detail = "MP4 ftyp box size/header structure invalid."
+
+    return CarvedCandidate(
+        file_type="MP4",
+        start_offset=start_offset,
+        end_offset=start_offset + carved_size,
+        carved_size=carved_size,
+        candidate_sha256=hashlib.sha256(mp4_bytes).hexdigest(),
+        validation_status=status,
+        validation_detail=detail,
+        metadata={"boxes": boxes},
+    )
+
+
+def carve_and_validate_eml(
+    fh: BinaryIO,
+    start_offset: int,
+    image_size: int,
+    max_carve_bytes: int = DEFAULT_MAX_CARVE_BYTES,
+) -> CarvedCandidate:
+    """Carves an RFC-5322 plain-text email artifact up to null-byte slack or sector padding."""
+    limit = min(image_size, start_offset + min(max_carve_bytes, 256 * 1024))
+    fh.seek(start_offset)
+    buf = fh.read(limit - start_offset)
+    null_idx = buf.find(b"\x00")
+    raw = buf[:null_idx] if null_idx != -1 else buf
+    if len(raw) < 16 or not raw.startswith(b"From: "):
+        return CarvedCandidate(
+            file_type="EML",
+            start_offset=start_offset,
+            end_offset=start_offset + len(raw),
+            carved_size=len(raw),
+            candidate_sha256=hashlib.sha256(raw).hexdigest(),
+            validation_status="INVALID",
+            validation_detail="EML header incomplete.",
+            metadata={},
+        )
+
+    has_sep = (b"\r\n\r\n" in raw) or (b"\n\n" in raw)
+    has_fields = (b"Subject:" in raw or b"To:" in raw or b"Date:" in raw)
+    # Trim trailing partial non-printable garbage if any
+    valid_bytes = bytearray()
+    for byte_val in raw:
+        if byte_val in (9, 10, 13) or (32 <= byte_val <= 126):
+            valid_bytes.append(byte_val)
+        else:
+            break
+    eml_bytes = bytes(valid_bytes)
+    status = "VALIDATED" if (has_sep and has_fields and len(eml_bytes) >= 40) else "PARTIAL"
+    return CarvedCandidate(
+        file_type="EML",
+        start_offset=start_offset,
+        end_offset=start_offset + len(eml_bytes),
+        carved_size=len(eml_bytes),
+        candidate_sha256=hashlib.sha256(eml_bytes).hexdigest(),
+        validation_status=status,
+        validation_detail=(
+            f"Validated RFC-5322 email headers and body ({len(eml_bytes)} bytes)."
+            if status == "VALIDATED"
+            else "Found 'From: ' line but MIME separator/headers are incomplete."
+        ),
+        metadata={"has_mime_separator": has_sep, "has_standard_headers": has_fields},
+    )
+
+
+def carve_and_validate_pe(
+    fh: BinaryIO,
+    start_offset: int,
+    image_size: int,
+    max_carve_bytes: int = DEFAULT_MAX_CARVE_BYTES,
+) -> CarvedCandidate:
+    """Validates DOS MZ + PE\\x00\\x00 COFF header & section extents without execution."""
+    fh.seek(start_offset)
+    dos_hdr = fh.read(0x40)
+    if len(dos_hdr) < 0x40 or dos_hdr[:2] != b"MZ":
+        return CarvedCandidate(
+            file_type="PE",
+            start_offset=start_offset,
+            end_offset=start_offset + len(dos_hdr),
+            carved_size=len(dos_hdr),
+            candidate_sha256=hashlib.sha256(dos_hdr).hexdigest(),
+            validation_status="INVALID",
+            validation_detail="Truncated DOS MZ header.",
+            metadata={},
+        )
+
+    e_lfanew = struct.unpack("<I", dos_hdr[0x3C:0x40])[0]
+    if not (0x40 <= e_lfanew <= 4096) or start_offset + e_lfanew + 24 > image_size:
+        return CarvedCandidate(
+            file_type="PE",
+            start_offset=start_offset,
+            end_offset=start_offset + 64,
+            carved_size=64,
+            candidate_sha256=hashlib.sha256(dos_hdr).hexdigest(),
+            validation_status="INVALID",
+            validation_detail="MZ header does not point to a valid PE\\0\\0 offset.",
+            metadata={"e_lfanew": e_lfanew},
+        )
+
+    fh.seek(start_offset + e_lfanew)
+    pe_hdr = fh.read(24)
+    if len(pe_hdr) < 24 or pe_hdr[:4] != b"PE\x00\x00":
+        return CarvedCandidate(
+            file_type="PE",
+            start_offset=start_offset,
+            end_offset=start_offset + 64,
+            carved_size=64,
+            candidate_sha256=hashlib.sha256(dos_hdr).hexdigest(),
+            validation_status="INVALID",
+            validation_detail="Missing PE\\x00\\x00 COFF signature at e_lfanew.",
+            metadata={"e_lfanew": e_lfanew},
+        )
+
+    machine, num_sections, _, _, _, opt_hdr_size, _ = struct.unpack("<HHIIIHH", pe_hdr[4:24])
+    carved_size = min(max(512, e_lfanew + 24 + opt_hdr_size + num_sections * 40), image_size - start_offset, max_carve_bytes)
+    # Also inspect section headers if non-zero raw data extents exist
+    sec_off = start_offset + e_lfanew + 24 + opt_hdr_size
+    if 0 < num_sections <= 32 and sec_off + num_sections * 40 <= image_size:
+        fh.seek(sec_off)
+        sec_tbl = fh.read(num_sections * 40)
+        for i in range(num_sections):
+            s_raw_size, s_raw_ptr = struct.unpack("<II", sec_tbl[i * 40 + 16 : i * 40 + 24])
+            if s_raw_ptr > 0 and s_raw_size > 0 and start_offset + s_raw_ptr + s_raw_size <= min(image_size, start_offset + max_carve_bytes):
+                carved_size = max(carved_size, s_raw_ptr + s_raw_size)
+
+    fh.seek(start_offset)
+    pe_bytes = fh.read(carved_size)
+    return CarvedCandidate(
+        file_type="PE",
+        start_offset=start_offset,
+        end_offset=start_offset + carved_size,
+        carved_size=carved_size,
+        candidate_sha256=hashlib.sha256(pe_bytes).hexdigest(),
+        validation_status="VALIDATED",
+        validation_detail=f"Validated PE/COFF header (machine=0x{machine:04X}, sections={num_sections}).",
+        metadata={"machine": hex(machine), "sections": num_sections, "e_lfanew": e_lfanew},
+    )
+
+
+def carve_and_validate_elf(
+    fh: BinaryIO,
+    start_offset: int,
+    image_size: int,
+    max_carve_bytes: int = DEFAULT_MAX_CARVE_BYTES,
+) -> CarvedCandidate:
+    """Validates an ELF32/ELF64 binary header safely without executing it."""
+    fh.seek(start_offset)
+    hdr = fh.read(64)
+    if len(hdr) < 52 or hdr[:4] != b"\x7fELF":
+        return CarvedCandidate(
+            file_type="ELF",
+            start_offset=start_offset,
+            end_offset=start_offset + len(hdr),
+            carved_size=len(hdr),
+            candidate_sha256=hashlib.sha256(hdr).hexdigest(),
+            validation_status="INVALID",
+            validation_detail="Truncated ELF header.",
+            metadata={},
+        )
+    elf_class = hdr[4]
+    endian = "<" if hdr[5] == 1 else ">"
+    if elf_class == 2 and len(hdr) >= 64:
+        e_shoff = struct.unpack(f"{endian}Q", hdr[40:48])[0]
+        e_shentsize, e_shnum = struct.unpack(f"{endian}HH", hdr[58:62])
+        carved_size = max(64, e_shoff + e_shentsize * e_shnum) if e_shoff > 0 and e_shnum > 0 else 512
+    elif elf_class == 1:
+        e_shoff = struct.unpack(f"{endian}I", hdr[32:36])[0]
+        e_shentsize, e_shnum = struct.unpack(f"{endian}HH", hdr[46:50])
+        carved_size = max(52, e_shoff + e_shentsize * e_shnum) if e_shoff > 0 and e_shnum > 0 else 512
+    else:
+        return CarvedCandidate(
+            file_type="ELF",
+            start_offset=start_offset,
+            end_offset=start_offset + len(hdr),
+            carved_size=len(hdr),
+            candidate_sha256=hashlib.sha256(hdr).hexdigest(),
+            validation_status="INVALID",
+            validation_detail="Unsupported ELF class identifier.",
+            metadata={"elf_class": elf_class},
+        )
+    carved_size = min(carved_size, image_size - start_offset, max_carve_bytes)
+    fh.seek(start_offset)
+    elf_bytes = fh.read(carved_size)
+    return CarvedCandidate(
+        file_type="ELF",
+        start_offset=start_offset,
+        end_offset=start_offset + carved_size,
+        carved_size=carved_size,
+        candidate_sha256=hashlib.sha256(elf_bytes).hexdigest(),
+        validation_status="VALIDATED",
+        validation_detail=f"Validated {'64-bit' if elf_class == 2 else '32-bit'} ELF header ({carved_size} bytes).",
+        metadata={"elf_class": elf_class},
+    )
+
+
+def carve_by_type(
+    file_type: str,
+    fh: BinaryIO,
+    start_offset: int,
+    image_size: int,
+    max_carve_bytes: int = DEFAULT_MAX_CARVE_BYTES,
+) -> CarvedCandidate | None:
+    dispatch = {
+        "JPEG": carve_and_validate_jpeg,
+        "PNG": carve_and_validate_png,
+        "PDF": carve_and_validate_pdf,
+        "GIF": carve_and_validate_gif,
+        "BMP": carve_and_validate_bmp,
+        "ZIP": carve_and_validate_zip_or_ooxml,
+        "SQLITE": carve_and_validate_sqlite,
+        "MP4": carve_and_validate_mp4,
+        "EML": carve_and_validate_eml,
+        "PE": carve_and_validate_pe,
+        "ELF": carve_and_validate_elf,
+    }
+    fn = dispatch.get(file_type)
+    if fn is None:
+        return None
+    return fn(fh, start_offset, image_size, max_carve_bytes=max_carve_bytes)
+
 
