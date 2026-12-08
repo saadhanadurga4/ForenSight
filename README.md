@@ -2,69 +2,70 @@
 
 ## Problem Statement
 
-Digital storage devices such as hard drives, SSDs, USB drives, and memory cards contain large amounts of sensitive information. When files are deleted, formatted, or lost due to storage corruption, they may still leave recoverable data traces.
+With the increasing use of digital storage devices such as hard drives, SSDs, USB drives, and memory cards, organizations and individuals face two major challenges: securely destroying sensitive information and recovering deleted digital evidence.
 
-Government agencies, law enforcement teams, cybersecurity professionals, and organizations face two major challenges:
+When files are deleted, formatted, or lost due to storage corruption, important information may still remain on storage devices. This creates challenges for law enforcement agencies, government organizations, cybersecurity professionals, and digital forensic investigators.
 
-- **Secure Data Destruction:** Permanently sanitizing sensitive information before storage devices are reused, transferred, or disposed of.
-- **Digital Evidence Recovery:** Recovering deleted or damaged files during forensic investigations, including files that are fragmented across storage locations.
+Existing solutions often provide separate tools for data destruction and file recovery, making forensic investigations more complex and time-consuming.
 
-Existing solutions often handle data destruction and file recovery separately, requiring investigators to use multiple tools.
-
-ForenSight addresses this challenge by integrating secure data sanitization, advanced file recovery, and forensic reporting into a single platform.
+There is a need for a unified platform that can securely sanitize digital data while also recovering deleted, damaged, and fragmented files, maintaining evidence integrity and providing reliable forensic reports.
 
 ## Description
 
-ForenSight is an integrated Digital Forensics and Secure Data Sanitization platform designed to help investigators recover deleted digital evidence and securely erase sensitive information.
+ForenSight is an integrated Digital Forensics and Secure Data Sanitization platform developed to combine secure data destruction and advanced digital evidence recovery within a single workstation.
 
-The application provides three major functional modules: Secure Drive Eraser, Secure File & Folder Eraser, and Advanced File Carving & Recovery.
+The platform consists of three major functional modules: Secure Drive Eraser, Secure File & Folder Eraser, and Advanced File Carving & Recovery.
 
-The recovery module scans storage images without depending on file system metadata, identifies files using their signatures, validates recovered file structures, and attempts to reconstruct fragmented files. It also provides confidence scores to help investigators evaluate recovery results.
+The Advanced File Recovery module scans storage images to identify deleted files using file signatures and structural validation. It attempts to reconstruct fragmented files even when their data fragments are stored at different locations. Recovered files are classified based on their validity and assigned confidence scores to help investigators evaluate recovery results.
 
-The sanitization module supports controlled file and folder overwriting, metadata cleansing, batch operations, and virtual disk sanitization with verification.
+The Secure File & Folder Eraser module supports controlled multi-pass overwriting, selective file and folder sanitization, batch operations, metadata cleansing, and erasure verification.
 
-To maintain forensic integrity, ForenSight includes examiner authentication, investigation case management, tamper-evident audit logging, and cryptographically signed investigation reports.
+The Secure Drive Eraser module provides storage device inventory, sandbox virtual disk sanitization, and simulation-based drive erasure with sector-level verification.
 
-The application uses a sandbox-based execution environment to safely demonstrate destructive operations without directly modifying the host computer's physical drives.
+For maintaining forensic integrity, ForenSight includes examiner authentication, investigation case management, tamper-evident audit logging, cryptographic verification, and signed JSON and PDF forensic reports.
+
+The application uses a sandbox-based execution environment to safely demonstrate recovery and sanitization operations without directly performing destructive writes on the host computer's physical drives.
 
 ## Key Features
 
-- **Advanced File Recovery:** Recovers deleted files from storage images using signature-based and structural file carving techniques.
-- **Fragmented File Reconstruction:** Attempts to reconstruct fragmented PNG, JPEG, and PDF files even when their fragments are stored at different locations.
-- **Intelligent File Classification:** Validates recovered files, identifies their formats, detects duplicates, and assigns confidence scores.
-- **Secure File & Folder Erasure:** Supports controlled multi-pass overwriting, batch operations, and post-erasure verification.
+- **Advanced File Carving and Recovery:** Identifies and recovers deleted files using signature-based and structural file carving techniques.
+- **Fragmented File Reconstruction:** Attempts to reconstruct fragmented PNG, JPEG, and PDF files from non-contiguous storage locations.
+- **Intelligent File Classification:** Validates recovered files, identifies file formats, detects duplicates, and assigns confidence scores.
+- **Secure File and Folder Erasure:** Provides controlled multi-pass overwriting, selective deletion, batch sanitization, and post-erasure verification.
 - **Secure Drive Sanitization:** Supports sandbox virtual disk sanitization and simulation with sector-level verification.
 - **Metadata Cleansing:** Inspects and removes supported metadata from JPEG, PNG, PDF, and DOCX files.
-- **Forensic Audit & Reporting:** Maintains tamper-evident audit logs and generates cryptographically signed JSON and PDF investigation reports.
-- **Investigation Management:** Provides examiner authentication, case management, evidence tracking, and a centralized workstation interface.
+- **Forensic Audit and Reporting:** Maintains tamper-evident audit logs and generates cryptographically signed JSON and PDF forensic reports.
+- **Investigation Management:** Provides examiner authentication, case management, evidence tracking, and a centralized digital forensics workstation.
 
 ## Technologies Used
 
 - **Frontend:** React 19, TypeScript, Vite 6, Tailwind CSS v4
 - **Backend:** Python 3.13, Flask 3.1
 - **Database:** SQLite (Write-Ahead Logging)
-- **File Recovery:** Python-based signature scanning, structural validation, and fragment reconstruction
+- **File Recovery:** Python-based signature scanning, structural validation, and fragmented-file reconstruction
 - **Cryptography:** SHA-256, scrypt, Ed25519
 - **Reporting:** ReportLab, JSON
-- **Testing:** pytest, TypeScript compiler, Vite production build
+- **Testing:** pytest, TypeScript Compiler, Vite Production Build
 
 ## Tools Used
 
-- Antigravity – AI-assisted development and code implementation
+- Antigravity – AI-assisted development and implementation
 - Git – Version control
 - GitHub – Source code hosting and collaboration
 - Windows 11 – Development and execution environment
-- Terminal / Command Prompt – Running the application and development commands
+- Terminal / Command Prompt – Application execution and development commands
 - pytest – Backend testing and validation
 
 ## Team Members
 
 | Name | Roll Number | Role |
 |---|---|---|
-| Saadhana Durga S | [Your Roll Number] | [Your Role] |
-| [Team Member 2] | [Roll Number] | [Role] |
-| [Team Member 3] | [Roll Number] | [Role] |
-| [Team Member 4] | [Roll Number] | [Role] |
+| Saadhana Durga S | 7376252IT316 | Team Leader |
+| Ananthika S | 7376252IT112 | Team Member |
+| Sampavi S | 7376252IT321 | Team Member |
+| Devika T | 7376252IT141 | Team Member |
+| Dharshini N | 7376252BT122 | Team Member |
+| Tarunnika H | 7376252BT211 | Team Member |
 
 ## How to Run
 
@@ -77,7 +78,7 @@ The application uses a sandbox-based execution environment to safely demonstrate
 
 **Installation and Execution**
 
-1. Clone the repository:
+1. Clone the GitHub repository:
 
    ```bash
    git clone https://github.com/saadhanadurga4/ForenSight.git
@@ -89,21 +90,21 @@ The application uses a sandbox-based execution environment to safely demonstrate
    cd ForenSight
    ```
 
-3. Run the application using the provided startup script:
+3. Run the provided startup script:
 
    ```bash
    run_project.bat
    ```
 
-4. The startup script checks dependencies, creates the Python virtual environment if required, installs dependencies, builds the frontend, and starts the backend server.
+4. The startup script automatically checks the required dependencies, creates the Python virtual environment if necessary, installs backend and frontend dependencies, builds the frontend, and starts the backend server.
 
-5. Open the application in your browser at:
+5. Open the application in your browser:
 
    ```text
    http://127.0.0.1:5000
    ```
 
-6. Complete examiner authentication and create an investigation case to begin using the application.
+6. Complete examiner authentication and create an investigation case to start using ForenSight.
 
-**Safety Note:** ForenSight currently performs destructive sanitization operations within its sandbox environment. Direct destructive writes to physical host drives and operating system boot drives are blocked. Software-based overwriting does not guarantee physical NAND erasure on SSDs or flash storage.
+**Safety Note:** Destructive sanitization operations are restricted to the application's sandbox environment. Direct destructive writes to physical host drives and operating system boot drives are blocked. Software overwriting does not guarantee physical NAND erasure on SSDs or flash storage.
 
